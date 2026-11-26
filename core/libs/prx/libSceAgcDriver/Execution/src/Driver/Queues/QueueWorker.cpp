@@ -293,6 +293,7 @@ void Driver::run(std::uint32_t id) noexcept {
                 worker.executingPacket.store(0, std::memory_order_relaxed);
                 if (APS5_ENABLE_TIMING_LOG) submission.dequeuedAt = std::chrono::steady_clock::now();
                 if (id == 0) queue0Executing = submission.suspend ? 0 : submission.received;
+                if (id == 0) queue0ExecutingSerial = submission.serial;
                 struct OrderHold {
                     std::atomic<std::uint32_t>& holders;
                     explicit OrderHold(std::atomic<std::uint32_t>& holders) : holders(holders) { holders.fetch_add(1, std::memory_order_acq_rel); }
@@ -345,6 +346,7 @@ void Driver::run(std::uint32_t id) noexcept {
                     forgetUnfinishedWrites(workers.at(id), submission);
                 }
                 if (id == 0) queue0Executing = 0;
+                if (id == 0) queue0ExecutingSerial = 0;
                 if (id != 0) {
                     workers.at(id).executingWaitFree = 0;
                     workers.at(id).executingWaits = false;
