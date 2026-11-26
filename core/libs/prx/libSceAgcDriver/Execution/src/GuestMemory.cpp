@@ -1514,6 +1514,17 @@ struct WriteTracker {
         return leaf != nullptr ? leaf->times[block % LeafBlocks].load(std::memory_order_relaxed) : 0;
     }
 
+    bool groupObserved(std::uint64_t block, std::uint64_t need, std::uint64_t timeNeed, bool& hitByTime) const {
+        if (block % CoarseBlocks != 0 || block / LeafBlocks >= observationLeafCount) return false;
+        const auto* leaf = observationLeaves[block / LeafBlocks].load(std::memory_order_relaxed);
+        if (leaf == nullptr) return false;
+        const auto group = (block % LeafBlocks) / CoarseBlocks;
+        if (leaf->coarse[group].load(std::memory_order_relaxed) >= need) return true;
+        if (timeNeed == 0 || leaf->coarseTimes[group].load(std::memory_order_relaxed) <= timeNeed) return false;
+        hitByTime = true;
+        return true;
+    }
+
     bool observedSince(std::uint64_t first, std::uint64_t stop, std::uint64_t epoch, std::uint64_t since, std::uint64_t unwatched, std::uint64_t mapping) const {
         const auto* table = observationTable.load(std::memory_order_acquire);
         if (table == nullptr || observationUnwatched.load(std::memory_order_acquire) != unwatched || observationMapping.load(std::memory_order_acquire) != mapping) return false;
@@ -2360,6 +2371,12 @@ Observation observe(std::uint64_t address, std::size_t bytes, bool memoized) {
         bool open = false;
         std::uint64_t from = 0;
         for (auto block = tracker.blockOf(first); block <= lastBlock; ++block) {
+            if (lastBlock - block >= WriteTracker::CoarseBlocks - 1 && tracker.groupObserved(block, need, timeNeed, hitByTime)) {
+                if (open) addRun(from, block - 1);
+                open = false;
+                block += WriteTracker::CoarseBlocks - 1;
+                continue;
+            }
             const bool satisfied = tracker.observedTick(block) >= need || (timeNeed != 0 && tracker.observedTime(block) > timeNeed && (hitByTime = true));
             if (!satisfied) {
                 if (!open) from = block;
