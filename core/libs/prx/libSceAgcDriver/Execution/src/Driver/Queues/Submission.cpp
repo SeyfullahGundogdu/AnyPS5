@@ -539,10 +539,30 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
         }
         return oldest;
     };
-    const auto full = [&] {
+    static const std::uint64_t aheadAll = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{0};
+    }();
+    const auto oldestAny = [&] {
+        std::uint64_t oldest = 0;
+        for (const auto& [queue, worker] : workers) {
+            const std::uint64_t serials[] = {worker.executingSerial, worker.pending.empty() ? std::uint64_t{0} : worker.pending.front().serial};
+            for (const auto serial : serials) {
+                if (serial != 0 && (oldest == 0 || serial < oldest)) oldest = serial;
+            }
+        }
+        return oldest;
+    };
+    const auto graphicsFull = [&] {
         const auto oldest = oldestGraphics();
         return oldest != 0 && oldest != submissionRoomExpired && accepted - oldest >= ahead;
     };
+    const auto anyFull = [&] {
+        if (aheadAll == 0 || oldestGraphics() == 0) return false;
+        const auto oldest = oldestAny();
+        return oldest != 0 && oldest != anyRoomExpired && accepted - oldest >= aheadAll;
+    };
+    const auto full = [&] { return graphicsFull() || anyFull(); };
     if (!full()) return;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     bool expired = false;
@@ -554,7 +574,8 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     ++idleWaiters;
     while (!released()) changed.wait_for(lock, std::chrono::microseconds(200));
     --idleWaiters;
-    if (expired) submissionRoomExpired = oldestGraphics();
+    if (expired && graphicsFull()) submissionRoomExpired = oldestGraphics();
+    if (expired && anyFull()) anyRoomExpired = oldestAny();
 }
 
 bool Driver::awaitsTitle(std::uint64_t awaited) const {
