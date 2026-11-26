@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <algorithm>
 #include <atomic>
@@ -875,7 +876,9 @@ bool ProvedSingleUniform(const GuestTextureResource& resource, std::uint64_t gue
     if (proof.generation != 0 && proof.address == resource.baseAddress && proof.bytes == guestBytes && proof.format == resource.format && collected != 0 && GuestMemory::UnchangedSince(resource.baseAddress, static_cast<std::size_t>(guestBytes), proof.generation)) return proof.uniform;
     std::byte first[16]{};
     bool uniform = true;
-    std::vector<std::byte> buffer(std::min<std::uint64_t>(guestBytes, std::uint64_t(1) << 20));
+    struct ProofBufferStorage {};
+    auto& buffer = HostThreadLocal<std::vector<std::byte>, ProofBufferStorage>();
+    buffer.resize(static_cast<std::size_t>(std::min<std::uint64_t>(guestBytes, std::uint64_t(1) << 20)));
     {
         const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureRead);
         GuestMemory::ReadCommitted(resource.baseAddress, std::span(first, bytes));
