@@ -1,3 +1,5 @@
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +31,10 @@ int main() {
     SSL_CTX_set_post_handshake_auth_nid_postfix(context, 1);
     Require(SSL_process_quic_post_handshake_nid_postfix(ssl) == 1, "SSL_process_quic_post_handshake must return 1");
     SSL_set_quic_use_legacy_codepoint_nid_postfix(ssl, 1);
+    const std::uint8_t* peerParams = reinterpret_cast<const std::uint8_t*>(context);
+    std::size_t peerParamsLength = 7;
+    SSL_get_peer_quic_transport_params_nid_postfix(reinterpret_cast<const LibreSsl3Ssl*>(ssl), &peerParams, &peerParamsLength);
+    Require(peerParams == nullptr && peerParamsLength == 0, "SSL_get_peer_quic_transport_params must report no peer parameters");
 
     Require(std::memcmp(context, untouchedContext, sizeof(context)) == 0, "a call wrote the SSL_CTX");
     Require(std::memcmp(ssl, untouchedSsl, sizeof(ssl)) == 0, "a call wrote the SSL");

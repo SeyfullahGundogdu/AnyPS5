@@ -1,6 +1,9 @@
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 
 extern "C" {
 
@@ -76,8 +79,11 @@ int APS5_VABI X509_new_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI SSL_get_peer_quic_transport_params_nid_postfix(const LibreSsl3Ssl* ssl, const std::uint8_t** params, std::size_t* paramsLength) {
+    if (ssl == nullptr) throw std::invalid_argument("SSL_get_peer_quic_transport_params requires an SSL");
+    const std::uint8_t* const received = nullptr;
+    const std::size_t receivedLength = 0;
+    if (!GuestPtr<const std::uint8_t*>(params).CopyOut(received) || !GuestPtr<std::size_t>(paramsLength).CopyOut(receivedLength)) APS5_INVALID_ARG_EX;
 }
 
 int APS5_VABI X509_set_issuer_name_nid_postfix() {
