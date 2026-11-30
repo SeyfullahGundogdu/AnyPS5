@@ -577,7 +577,7 @@ void Driver::waitForFlipRoom(const Submission& submission) {
 void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     static const std::uint64_t ahead = [] {
         const char* text = std::getenv("APS5_SUBMIT_AHEAD");
-        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{12};
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{32};
     }();
     if (ahead == 0 || onWorkerThread()) return;
     const auto oldestGraphics = [&] {
@@ -590,7 +590,7 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
     };
     static const std::uint64_t aheadAll = [] {
         const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
-        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{0};
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
     }();
     const auto oldestAny = [&] {
         std::uint64_t oldest = 0;
