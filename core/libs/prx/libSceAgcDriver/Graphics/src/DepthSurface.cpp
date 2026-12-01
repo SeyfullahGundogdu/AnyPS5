@@ -3351,11 +3351,22 @@ std::uint64_t& planeCopyClock() {
     return clock;
 }
 
-void evictPlaneCopies(const std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat>& keep) {
-    static const VkDeviceSize budget = [] {
+VkDeviceSize planeCopyBudget(const Context& context) {
+    static const std::optional<VkDeviceSize> configured = []() -> std::optional<VkDeviceSize> {
         const char* text = std::getenv("APS5_DEPTH_PLANE_COPY_MIB");
-        return static_cast<VkDeviceSize>(text != nullptr ? std::strtoull(text, nullptr, 10) : 256ull) << 20u;
+        if (text == nullptr) return std::nullopt;
+        return static_cast<VkDeviceSize>(std::strtoull(text, nullptr, 10)) << 20u;
     }();
+    if (configured) return *configured;
+    VkDeviceSize largest = 0;
+    for (std::uint32_t heap = 0; heap < std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++heap) {
+        if ((context.memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) largest = std::max(largest, context.memory.memoryHeaps[heap].size);
+    }
+    return std::max(VkDeviceSize{256} << 20u, largest / 16u);
+}
+
+void evictPlaneCopies(const Context& context, const std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat>& keep) {
+    const auto budget = planeCopyBudget(context);
     if (budget == 0) return;
     auto& copies = planeCopies();
     VkDeviceSize total = 0;
@@ -5854,7 +5865,7 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     if (DepthPlaneReuse() && !texture->HasReuseLookup()) {
         texture->SetReuseLookup([context, lookupWords = std::vector<std::uint32_t>(words.begin(), words.end()), resource, components] { return DepthSurfaceTexture(context, lookupWords, resource, components); });
     }
-    evictPlaneCopies(copyKey);
+    evictPlaneCopies(context, copyKey);
     return texture;
 }
 
