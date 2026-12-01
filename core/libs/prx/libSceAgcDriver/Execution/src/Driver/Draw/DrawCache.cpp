@@ -82,12 +82,12 @@ std::uint64_t Driver::DrawCacheBytes() {
 }
 
 bool Driver::drawCacheIndirect() {
-    static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
+    static const bool indirect = std::getenv("APS5_NO_DRAW_CACHE_INDIRECT") == nullptr;
     return indirect;
 }
 
 bool Driver::drawCachePushWord() {
-    static const bool pushWord = std::getenv("APS5_DRAW_CACHE_PUSH_WORD") != nullptr;
+    static const bool pushWord = std::getenv("APS5_NO_DRAW_CACHE_PUSH_WORD") == nullptr;
     return pushWord;
 }
 
