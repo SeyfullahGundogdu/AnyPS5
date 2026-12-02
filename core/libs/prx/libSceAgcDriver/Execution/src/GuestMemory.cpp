@@ -23,6 +23,7 @@
 #include <atomic>
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -1726,7 +1727,43 @@ struct WriteTracker {
             return true;
         }
     };
-    std::unordered_map<std::uint64_t, DriverPieces> driverPieces;
+    class DriverPieceTable {
+    public:
+        DriverPieces& operator[](std::uint64_t block) {
+            const auto key = block / PageBlocks;
+            if (cachedPage == nullptr || cachedKey != key) {
+                auto& page = pages[key];
+                if (page == nullptr) page = std::make_unique<Page>();
+                cachedKey = key;
+                cachedPage = page.get();
+            }
+            const auto slot = static_cast<std::size_t>(block % PageBlocks);
+            cachedPage->present.set(slot);
+            return cachedPage->entries[slot];
+        }
+
+        DriverPieces* find(std::uint64_t block) {
+            return const_cast<DriverPieces*>(std::as_const(*this).find(block));
+        }
+
+        const DriverPieces* find(std::uint64_t block) const {
+            const auto found = pages.find(block / PageBlocks);
+            if (found == pages.end()) return nullptr;
+            const auto slot = static_cast<std::size_t>(block % PageBlocks);
+            return found->second->present.test(slot) ? &found->second->entries[slot] : nullptr;
+        }
+
+    private:
+        static constexpr std::uint64_t PageBlocks = 1024;
+        struct Page {
+            std::array<DriverPieces, PageBlocks> entries{};
+            std::bitset<PageBlocks> present;
+        };
+        std::unordered_map<std::uint64_t, std::unique_ptr<Page>> pages;
+        std::uint64_t cachedKey = 0;
+        Page* cachedPage = nullptr;
+    };
+    DriverPieceTable driverPieces;
     std::unordered_map<std::uint64_t, std::uint64_t> rewatchStamps;
     std::atomic<bool> anyRewatchStamp{false};
 
@@ -1949,12 +1986,12 @@ struct WriteTracker {
             if (cpuPages.find(block) == cpuPages.end() && cpuStampOf(block) > generation) return true;
             if (newerPage(storesOnly ? cpuStoredPages : cpuPages, from, to)) return true;
             if (walked && newerPage(walkPages, from, to)) return true;
-            const auto found = driverPieces.find(block);
-            if (found == driverPieces.end()) {
+            const auto* found = driverPieces.find(block);
+            if (found == nullptr) {
                 if (!walked && newerPage(walkPages, 0, WriteBlockBytes)) return true;
                 continue;
             }
-            const auto& entry = found->second;
+            const auto& entry = *found;
             if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return true;
             for (const auto& piece : entry.pieces) {
                 if (piece.generation > generation && piece.begin < to && from < piece.end) return true;
@@ -1984,12 +2021,12 @@ struct WriteTracker {
 
     bool driverStoredOver(std::uint64_t address, std::uint64_t end, std::uint64_t generation) const {
         for (auto block = blockOf(address); block <= blockOf(end - 1); ++block) {
-            const auto found = driverPieces.find(block);
-            if (found == driverPieces.end()) continue;
+            const auto* found = driverPieces.find(block);
+            if (found == nullptr) continue;
             const auto begin = blockBegin(block);
             const auto from = std::max(address, begin) - begin;
             const auto to = std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin;
-            const auto& entry = found->second;
+            const auto& entry = *found;
             if (entry.whole > generation || entry.dropped > generation || entry.possibleWhole > generation || entry.possibleDropped > generation) return true;
             for (const auto& piece : entry.pieces) {
                 if (piece.generation > generation && piece.begin < to && from < piece.end) return true;
@@ -2152,7 +2189,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
         if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
-        if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
+        if (auto* found = tracker.driverPieces.find(block); found != nullptr) found->dropped = std::max<std::uint64_t>(found->dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
     unwatchSerial.fetch_add(1, std::memory_order_release);
@@ -3033,7 +3070,7 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         tracker.noteCpuStore(begin, end, tracker.generation);
         tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
         for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
-            if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
+            if (auto* found = tracker.driverPieces.find(block); found != nullptr) found->dropped = std::max<std::uint64_t>(found->dropped, tracker.generation);
             tracker.stamp(block, tracker.generation, StampKind::Cpu);
             tracker.rewatchStamps[block] = tracker.stampOf(block);
             tracker.anyRewatchStamp.store(true, std::memory_order_release);
@@ -3521,12 +3558,12 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
         }
     }
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
-        const auto found = tracker.driverPieces.find(block);
-        if (found == tracker.driverPieces.end()) return false;
+        const auto* found = tracker.driverPieces.find(block);
+        if (found == nullptr) return false;
         const auto start = tracker.blockBegin(block);
         const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
         const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
-        if (!found->second.covers(from, to, generation)) return false;
+        if (!found->covers(from, to, generation)) return false;
     }
     return true;
 }
@@ -3539,12 +3576,12 @@ bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, 
     const auto end = address + bytes;
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
         const auto found = tracker.driverPieces.find(block);
-        if (found == tracker.driverPieces.end()) return false;
-        if (found->second.whole > generation) continue;
+        if (found == nullptr) return false;
+        if (found->whole > generation) continue;
         const auto start = tracker.blockBegin(block);
         const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
         const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
-        if (!found->second.covers(from, to, generation)) return false;
+        if (!found->covers(from, to, generation)) return false;
     }
     return true;
 }
