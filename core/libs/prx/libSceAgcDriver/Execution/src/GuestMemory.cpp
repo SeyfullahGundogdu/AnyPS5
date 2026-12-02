@@ -168,6 +168,10 @@ bool brokenSource(WriteBumpSource source) {
     return broken[static_cast<std::size_t>(source)];
 }
 
+bool subscriptionsLive() {
+    return Index().live.load(std::memory_order_acquire) != 0;
+}
+
 void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
     auto& index = Index();
     if (bytes == 0 || index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
@@ -2102,6 +2106,19 @@ struct WriteTracker {
         if (cpu) leaf.cpuBlocks[block % LeafBlocks] = stampGeneration;
         if (stored) bumpSubscriptions(blockBegin(block), WriteBlockBytes, kind == StampKind::Driver ? WriteBumpSource::Driver : WriteBumpSource::Cpu);
     }
+
+    void stampDriverBlocks(std::uint64_t first, std::uint64_t last, std::uint64_t stampGeneration) {
+        for (auto block = first; block <= last;) {
+            auto& leaf = leafFor(block);
+            const auto begin = static_cast<std::size_t>(block % LeafBlocks);
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(last - block, LeafBlocks - 1 - begin)) + 1;
+            std::fill_n(leaf.blocks.begin() + static_cast<std::ptrdiff_t>(begin), count, stampGeneration);
+            for (auto coarse = begin / CoarseBlocks; coarse <= (begin + count - 1) / CoarseBlocks; ++coarse) leaf.coarseBlocks[coarse] = std::max(leaf.coarseBlocks[coarse], stampGeneration);
+            block += count;
+        }
+        if (!subscriptionsLive()) return;
+        for (auto block = first; block <= last; ++block) bumpSubscriptions(blockBegin(block), WriteBlockBytes, WriteBumpSource::Driver);
+    }
 };
 
 WriteTracker& Tracker() {
@@ -3498,11 +3515,9 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
     }
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
-    for (auto block = first; block <= last; ++block) {
-        tracker.stamp(block, tracker.generation, StampKind::Driver);
-        tracker.noteDriverStore(block, address, address + bytes, tracker.generation, complete);
-    }
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
+    tracker.stampDriverBlocks(first, last, generation);
+    for (auto block = first; block <= last; ++block) tracker.noteDriverStore(block, address, address + bytes, generation, complete);
     if (order != nullptr) *order = generation;
     return generation;
 }
