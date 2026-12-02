@@ -1367,9 +1367,20 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (drawParameters.indirect && indirectCpu) {
 
         const auto indirect = *drawParameters.indirect;
+        const auto baseVertexWords = UserDataWords(programs, roles, indirect.baseVertexLocation);
+        const auto startInstanceWords = UserDataWords(programs, roles, indirect.startInstanceLocation);
+        const auto drawIndexWords = indirect.drawIndexEnabled ? UserDataWords(programs, roles, indirect.drawIndexLocation) : std::vector<std::pair<std::size_t, std::size_t>>{};
+        std::vector<bool> recordPatched(programs.size(), false);
+        for (const auto* words : {&baseVertexWords, &startInstanceWords, &drawIndexWords}) {
+            for (const auto& [program, word] : *words) recordPatched[program] = true;
+        }
+        for (std::size_t i = 0; i < programs.size(); ++i) {
+            if (graphics.stages.tessellation && (programs[i].binary.stage == Stage::TessellationControl || programs[i].binary.stage == Stage::TessellationEvaluation)) recordPatched[i] = true;
+        }
+        if (graphics.stages.mesh && !programs.empty()) recordPatched[0] = true;
         results.reserve(programs.size() + 2u);
         for (std::size_t i = 0; i < programs.size(); ++i) {
-            if (programResults[i] == nullptr) continue;
+            if (programResults[i] == nullptr || !recordPatched[i]) continue;
             resultIndex[i] = results.size();
             results.push_back(ShaderRecompiler::RecompileResult(*programResults[i]));
             for (auto& stage : stages) {
@@ -1382,9 +1393,6 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         FinishLeaseWritesBeforeRead();
         auto records = ReadIndirectRecords(*localDevice, indirect);
         if (profile) Graphics::CountIndirectDraw(*indirectCpu, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
-        const auto baseVertexWords = UserDataWords(programs, roles, indirect.baseVertexLocation);
-        const auto startInstanceWords = UserDataWords(programs, roles, indirect.startInstanceLocation);
-        const auto drawIndexWords = indirect.drawIndexEnabled ? UserDataWords(programs, roles, indirect.drawIndexLocation) : std::vector<std::pair<std::size_t, std::size_t>>{};
         const auto drawable = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !indirect.indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
         std::size_t lastDrawable = records.size();
         for (std::size_t record = 0; record < records.size(); ++record) {
