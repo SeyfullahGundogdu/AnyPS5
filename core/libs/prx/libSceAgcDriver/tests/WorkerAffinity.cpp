@@ -48,6 +48,7 @@ int main(int argc, char** argv) {
 #else
     unsetenv("APS5_NO_COMMITTER_CORE");
     unsetenv("APS5_NO_FINISHER_CORE");
+    unsetenv("APS5_NO_GRAPHICS_QUEUE_CORE");
     unsetenv("APS5_WORKER_AFFINITY_MASK");
     setenv("APS5_NO_WORKER_AFFINITY", "1", 1);
     if (argc > 1) setenv("APS5_COMMITTER_CPU", argv[1], 1);
@@ -81,6 +82,13 @@ int main(int argc, char** argv) {
     });
     finisherThread.join();
     const auto afterFinisher = Allowed();
+    std::vector<int> graphics;
+    std::thread graphicsThread([&] {
+        AgcDriver::DriverDetail::ReserveGraphicsQueueCore();
+        graphics = Allowed();
+    });
+    graphicsThread.join();
+    const auto afterGraphics = Allowed();
     finisherReserved.set_value();
     thread.join();
     const int chosen = static_cast<int>(expected->chosen.id);
@@ -98,6 +106,13 @@ int main(int argc, char** argv) {
         Require(Contains(finisher, finisherChosen) && !Contains(finisher, chosen), "the finisher is not allowed its own reserved processor alone among the reserved ones");
         Require(!Contains(committerAfterFinisher, finisherChosen), "the committer kept the processor the finisher reserved after it");
         Require(Contains(committerAfterFinisher, chosen), "the finisher reservation took the committer off its reserved processor");
+        const auto third = CpuTopology::ChooseReservedCore(sets, {expected->chosen, second->chosen}, std::nullopt);
+        if (third.has_value()) {
+            const int graphicsChosen = static_cast<int>(third->chosen.id);
+            Require(!Contains(afterGraphics, graphicsChosen), "the graphics queue worker reserved no core: another thread of the process kept its processor");
+            Require(Contains(graphics, graphicsChosen) && !Contains(graphics, chosen) && !Contains(graphics, finisherChosen), "the graphics queue worker is not allowed its own reserved processor alone among the reserved ones");
+            std::printf("graphics queue worker reserved %d, allowed %zu\n", graphicsChosen, graphics.size());
+        }
         std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
     } else {
         std::printf("committer allowed %zu processors, reserved %d, others %zu\n", committer.size(), chosen, after.size());
