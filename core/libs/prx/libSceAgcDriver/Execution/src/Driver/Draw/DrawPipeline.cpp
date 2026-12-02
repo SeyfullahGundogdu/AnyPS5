@@ -504,6 +504,8 @@ struct DrawKeyHistoryTag {};
 }
 
 void DrawPipeline::NoteDrawKey(std::uint64_t key, std::uint64_t shape) {
+    static const bool reported = std::getenv("APS5_PROFILE_DRAW") != nullptr || std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    if (!reported) return;
     auto& history = ThreadScratch<DrawKeyHistory, DrawKeyHistoryTag>();
     const auto shapeSlot = static_cast<std::size_t>((shape ^ (shape >> 29u)) % RecentSlots);
     const auto slot = static_cast<std::size_t>((key ^ (key >> 29u)) % RecentSlots);
