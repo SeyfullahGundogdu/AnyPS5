@@ -266,4 +266,14 @@ ShaderMemory::PendingWrite Driver::QueryPendingSpan(std::uint64_t address, std::
     return Get().classifyPendingWrite(address, bytes, reason, pending, known);
 }
 
+bool Driver::AnyPendingSpan(std::uint64_t address, std::size_t bytes) {
+    if (checksQueuedWrites()) {
+        auto& pipeline = DrawPipeline::Queue0();
+        if (pipeline.Busy() && pipeline.Overlaps(address, bytes)) return true;
+    }
+    PendingView pending;
+    pending.Load();
+    return pending.Overlaps(address, bytes);
+}
+
 }

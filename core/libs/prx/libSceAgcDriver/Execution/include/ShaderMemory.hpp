@@ -41,6 +41,7 @@ public:
     // reads through the hook too, counting a difference.
     enum class PendingWrite : std::uint8_t { None, Sync, Raw, VerifyRaw, KnownValue, VerifyKnownValue };
     using PendingWriteQuery = PendingWrite (*)(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
+    using PendingWriteProbe = bool (*)(std::uint64_t address, std::size_t bytes);
     // Words served from known values by every capture, and the verified ones and their mismatches
     // (APS5_VERIFY_KNOWN_VALUES=1), for Driver.cpp's [copy] line.
     struct KnownValueCounts {
@@ -59,7 +60,7 @@ public:
     // by the driver: the [capture] line charges the waits made inside a capture to it.
     using WaitedMsProvider = double (*)();
     static void SetWaitedMsProvider(WaitedMsProvider provider);
-    explicit ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> initial, PendingWriteQuery pendingWrite = nullptr, PendingWriteObserver observe = nullptr, HookWaitCounter hookWaits = nullptr, PendingWriteQuery pendingSpan = nullptr);
+    explicit ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> initial, PendingWriteQuery pendingWrite = nullptr, PendingWriteObserver observe = nullptr, HookWaitCounter hookWaits = nullptr, PendingWriteQuery pendingSpan = nullptr, PendingWriteProbe pendingAny = nullptr);
     ~ShaderMemory();
     static constexpr std::size_t KeepBytes = 256;
     bool KeepTable(std::uint64_t address);
@@ -160,6 +161,7 @@ private:
     [[nodiscard]] std::size_t pageAtOrAfter(std::uint64_t base) const;
     Page& addPage(std::size_t position, std::uint64_t base);
     [[nodiscard]] bool overlapsInitial(std::uint64_t begin, std::uint64_t end) const;
+    [[nodiscard]] bool anyPending(std::uint64_t address, std::size_t bytes) const;
     bool place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent);
     void spill(std::size_t index);
     void spillTouching(std::uint64_t begin, std::uint64_t end);
@@ -179,6 +181,7 @@ private:
     HookWaitCounter hookWaits = nullptr;
     PendingWriteQuery pendingSpan = nullptr;
     bool queuedWritesRecorded = false;
+    PendingWriteProbe pendingAny = nullptr;
     bool spanQuery = false;
     const bool traceTableRepeats;
     std::size_t descriptorSpanBytes = 0;

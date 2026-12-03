@@ -171,7 +171,7 @@ bool Driver::capturedCurrent(std::span<const ShaderRecompiler::MemoryRegion> cap
         const auto bytes = region.bytes.size();
         if (bytes == 0) continue;
         if (registered(region)) continue;
-        if (Driver::QueryPendingSpan(address, bytes, {}) != ShaderMemory::PendingWrite::None || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
+        if (Driver::AnyPendingSpan(address, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
         GuestMemory::GuardRead(address, bytes);
         GuestMemory::FlushGpuWrites(address, bytes);
     }
@@ -208,7 +208,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
-                partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+                partMemories[part] = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan, &AnyPendingSpan);
                 memoryViews.push_back(partMemories[part].get());
             }
             auto compiled = CompileSplitTableCallParts(memoryViews, split, which, request);
@@ -773,7 +773,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         require(keepVariant != nullptr && keepVariant->shader == registeredShader, "dispatch cache belongs to another registered shader");
         if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
     } else if (!fromAhead) {
-        shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
+        shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan, &AnyPendingSpan);
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {

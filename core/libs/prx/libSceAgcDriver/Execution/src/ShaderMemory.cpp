@@ -645,7 +645,7 @@ void ShaderMemory::SetWaitedMsProvider(WaitedMsProvider provider) {
     waitedMsProvider.store(provider, std::memory_order_release);
 }
 
-ShaderMemory::ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> regions, PendingWriteQuery pendingWrite, PendingWriteObserver observe, HookWaitCounter hookWaits, PendingWriteQuery pendingSpan) : pendingWrite(pendingWrite), observe(observe), hookWaits(hookWaits), pendingSpan(pendingSpan != nullptr ? pendingSpan : pendingWrite), spanQuery(pendingSpan != nullptr), traceTableRepeats(TableRepeatsEnabled() && GuestMemory::CurrentPacket().queue == 0u) {
+ShaderMemory::ShaderMemory(std::span<const ShaderRecompiler::MemoryRegion> regions, PendingWriteQuery pendingWrite, PendingWriteObserver observe, HookWaitCounter hookWaits, PendingWriteQuery pendingSpan, PendingWriteProbe pendingAny) : pendingWrite(pendingWrite), observe(observe), hookWaits(hookWaits), pendingSpan(pendingSpan != nullptr ? pendingSpan : pendingWrite), pendingAny(pendingSpan != nullptr ? pendingAny : nullptr), spanQuery(pendingSpan != nullptr), traceTableRepeats(TableRepeatsEnabled() && GuestMemory::CurrentPacket().queue == 0u) {
     const ShaderRecompiler::RequestMemoryView validated(regions);
     initial.reserve(regions.size());
     for (const auto& region : regions) initial.emplace_back(region.guestAddress, region.bytes);
@@ -761,7 +761,7 @@ void ShaderMemory::preparePage(Page& page, std::uint64_t base) {
     // or where recorded GPU work writes into it (a whole-page read would wait for that work).
     if (GuestMemory::Accessible(reinterpret_cast<const void*>(base), PageBytes)) {
         if (WordwisePages() && pendingSpan != nullptr && !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoCaptureKnownLabels) && GuestMemory::RecordQueuedWrites(base, PageBytes)) queuedWritesRecorded = true;
-        if (WordwisePages() && pendingSpan != nullptr && pendingSpan(base, PageBytes, {}) != PendingWrite::None) {
+        if (WordwisePages() && pendingSpan != nullptr && anyPending(base, PageBytes)) {
             page.wordwise = true;
             ++CaptureTotals().pagesWordwise;
             return;
@@ -809,7 +809,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
     };
     const auto checkSpanBytes = std::max<std::size_t>(self.descriptorSpanBytes, sizeof(*value));
     if (page.wordwise && page.valid.Test(index) && !page.kept.Test(index) &&
-        (self.forceSync != 0u ? self.pendingSpan(address, checkSpanBytes, {}) != PendingWrite::None
+        (self.forceSync != 0u ? self.anyPending(address, checkSpanBytes)
                               : (spanInvalidatesCache(self.pendingSpan(address, checkSpanBytes, {})) ||
                                  (checkSpanBytes > sizeof(*value) && spanInvalidatesCache(self.pendingSpan(address, sizeof(*value), {})))))) {
         page.valid.Clear(index);
@@ -821,7 +821,7 @@ bool ShaderMemory::read(void* context, std::uint64_t address, std::uint32_t* val
         bool forcedRaw = false;
         if (page.wordwise) {
             if (self.descriptorSpanBytes > sizeof(word) &&
-                (self.forceSync != 0u ? self.pendingSpan(address, self.descriptorSpanBytes, {}) != PendingWrite::None
+                (self.forceSync != 0u ? self.anyPending(address, self.descriptorSpanBytes)
                                       : spanNeedsSync(self.pendingSpan(address, self.descriptorSpanBytes, {})))) {
                 std::vector<std::byte> span(self.descriptorSpanBytes);
                 const auto spanPolicy = self.forceSync == 0u && self.pendingWrite != nullptr ? self.pendingWrite(address, span.size(), span) : PendingWrite::Sync;
@@ -947,7 +947,7 @@ bool ShaderMemory::KeepTable(std::uint64_t address) {
     if (std::any_of(keptRanges.begin(), keptRanges.end(), [&](const auto& range) { return range.first < end && address < range.second; })) return false;
     if (std::any_of(supplied.begin(), supplied.end(), [&](const Supplied& entry) { return entry.begin < end && address < entry.end; })) return false;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), KeepBytes)) return false;
-    const auto quiet = [&] { return pendingSpan != nullptr && pendingSpan(address, KeepBytes, {}) == PendingWrite::None; };
+    const auto quiet = [&] { return pendingSpan != nullptr && !anyPending(address, KeepBytes); };
     if (!quiet()) return false;
     std::array<std::uint32_t, Words> copy;
     GuestMemory::CopyGuestBytes(copy.data(), reinterpret_cast<const void*>(address), KeepBytes);
@@ -1111,6 +1111,10 @@ std::uint64_t ShaderMemory::descriptorScope(void* context, std::size_t bytes) {
     return self.rawInvalidations;
 }
 
+bool ShaderMemory::anyPending(std::uint64_t address, std::size_t bytes) const {
+    return pendingAny != nullptr ? pendingAny(address, bytes) : pendingSpan(address, bytes, {}) != PendingWrite::None;
+}
+
 bool ShaderMemory::accessible(void* context, std::uint64_t address, std::uint64_t bytes) {
     auto& self = *static_cast<ShaderMemory*>(context);
     if (bytes == 0 || address > std::numeric_limits<std::uint64_t>::max() - bytes) return false;
@@ -1152,7 +1156,7 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
     const auto layout = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     const auto generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
     if (generation == 0) return {};
-    if (self.pendingSpan != nullptr && self.pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
+    if (self.pendingSpan != nullptr && self.anyPending(address, static_cast<std::size_t>(bytes))) return {};
     if (anyFetched) {
         std::array<std::uint32_t, PageWords> current{};
         for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
