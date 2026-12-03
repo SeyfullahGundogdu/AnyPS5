@@ -1757,6 +1757,21 @@ struct WriteTracker {
             return found->second->present.test(slot) ? &found->second->entries[slot] : nullptr;
         }
 
+        template<typename Each>
+        void ForEach(std::uint64_t first, std::uint64_t last, Each&& each) {
+            for (auto block = first; block <= last;) {
+                auto& entry = (*this)[block];
+                const auto slot = static_cast<std::size_t>(block % PageBlocks);
+                const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(last - block, PageBlocks - 1 - slot)) + 1;
+                each(entry);
+                for (std::size_t next = 1; next < count; ++next) {
+                    cachedPage->present.set(slot + next);
+                    each(cachedPage->entries[slot + next]);
+                }
+                block += count;
+            }
+        }
+
     private:
         static constexpr std::uint64_t PageBlocks = 1024;
         struct Page {
@@ -1847,20 +1862,30 @@ struct WriteTracker {
         }
     }
 
+    static void noteWholeDriverStore(DriverPieces& entry, std::uint64_t stampGeneration, bool complete) {
+        if (complete) {
+            entry = DriverPieces{};
+            entry.whole = stampGeneration;
+            return;
+        }
+        entry.possibleWhole = stampGeneration;
+        if (entry.possibleDropped != 0) entry.possibleDropped = 0;
+        if (std::any_of(entry.possiblePieces.begin(), entry.possiblePieces.end(), [](const DriverPiece& piece) { return piece.generation != 0 || piece.begin != 0 || piece.end != 0; })) entry.possiblePieces = {};
+    }
+
+    void noteDriverStores(std::uint64_t first, std::uint64_t last, std::uint64_t address, std::uint64_t end, std::uint64_t stampGeneration, bool complete) {
+        noteDriverStore(first, address, end, stampGeneration, complete);
+        if (last == first) return;
+        if (last - first > 1) driverPieces.ForEach(first + 1, last - 1, [&](DriverPieces& entry) { noteWholeDriverStore(entry, stampGeneration, complete); });
+        noteDriverStore(last, address, end, stampGeneration, complete);
+    }
+
     void noteDriverStore(std::uint64_t block, std::uint64_t address, std::uint64_t end, std::uint64_t stampGeneration, bool complete) {
         const auto begin = blockBegin(block);
         const auto from = static_cast<std::uint32_t>(std::max(address, begin) - begin);
         const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, begin + WriteBlockBytes) - begin);
         if (from == 0 && to == WriteBlockBytes) {
-            auto& entry = driverPieces[block];
-            if (complete) {
-                entry = DriverPieces{};
-                entry.whole = stampGeneration;
-            } else {
-                entry.possibleWhole = stampGeneration;
-                entry.possibleDropped = 0;
-                entry.possiblePieces = {};
-            }
+            noteWholeDriverStore(driverPieces[block], stampGeneration, complete);
             return;
         }
         auto& entry = driverPieces[block];
@@ -3517,7 +3542,7 @@ static std::uint64_t markWritten(std::uint64_t address, std::size_t bytes, bool 
     const auto last = tracker.blockOf(address + bytes - 1);
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
     tracker.stampDriverBlocks(first, last, generation);
-    for (auto block = first; block <= last; ++block) tracker.noteDriverStore(block, address, address + bytes, generation, complete);
+    tracker.noteDriverStores(first, last, address, address + bytes, generation, complete);
     if (order != nullptr) *order = generation;
     return generation;
 }
