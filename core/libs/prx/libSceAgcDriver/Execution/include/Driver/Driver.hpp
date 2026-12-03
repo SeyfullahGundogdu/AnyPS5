@@ -532,6 +532,7 @@ private:
 
     std::atomic<std::uint64_t> eventSerial{0};
     alignas(64) std::shared_ptr<ShaderRegistry> shaders = std::make_shared<ShaderRegistry>();
+    std::atomic<std::shared_ptr<const ShaderRegistry>> publishedShaders{shaders};
 
     std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>> dispatchCache;
 

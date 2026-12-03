@@ -3008,10 +3008,7 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     std::shared_ptr<const ShaderRegistry> registry;
     std::shared_ptr<const ShaderSnapshot> owner;
     std::vector<std::shared_ptr<const ShaderSnapshot>> selectedStages;
-    {
-        std::lock_guard lock(mutex);
-        registry = shaders;
-    }
+    registry = publishedShaders.load(std::memory_order_acquire);
     for (const auto* shader : stages) {
         const auto fields = GuestShaderFields(shader);
         const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(fields.code));
@@ -3179,11 +3176,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         transaction.Commit();
         return;
     }
-    std::shared_ptr<const ShaderRegistry> registry;
-    {
-        std::lock_guard lock(mutex);
-        registry = shaders;
-    }
+    const auto registry = publishedShaders.load(std::memory_order_acquire);
     const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(fields.code));
     require(registry != nullptr && registry->contains(address), "static ABI refers to an unregistered shader");
     const auto snapshot = RegisteredHeader(*registry, shader);
@@ -3351,11 +3344,7 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
     if ((primitiveType != 0 && primitiveType != 7 && primitiveType != 17) || pixel == nullptr) return;
     ShaderPreparationTransaction transaction;
     require(vertex != nullptr && pixel != nullptr, "rectangle ABI requires vertex and fragment shaders");
-    std::shared_ptr<const ShaderRegistry> registry;
-    {
-        std::lock_guard lock(mutex);
-        registry = shaders;
-    }
+    const auto registry = publishedShaders.load(std::memory_order_acquire);
     const auto lookup = [&](const Shader* shader) {
         const auto address = reinterpret_cast<std::uintptr_t>(const_cast<const void*>(GuestShaderFields(shader).code));
         require(registry != nullptr && registry->contains(address), "rectangle ABI refers to an unregistered shader");
@@ -3375,11 +3364,11 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
 void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
     std::vector<std::shared_ptr<const ShaderSnapshot>> snapshots;
     {
-        std::lock_guard lock(mutex);
-        if (shaders == nullptr) return;
+        const auto registry = publishedShaders.load(std::memory_order_acquire);
+        if (registry == nullptr) return;
         for (const auto* shader : stages) {
             if (shader == nullptr) continue;
-            if (auto snapshot = RegisteredHeader(*shaders, shader)) snapshots.push_back(std::move(snapshot));
+            if (auto snapshot = RegisteredHeader(*registry, shader)) snapshots.push_back(std::move(snapshot));
         }
     }
     for (const auto& snapshot : snapshots) static_cast<void>(FailedRegistration(*snapshot));
@@ -3523,8 +3512,7 @@ ShaderSnapshot PrepareStencilCopyPixelProgram(bool multisampled) {
 }
 
 std::shared_ptr<const ShaderRegistry> Driver::RegisteredShaders() {
-    std::lock_guard lock(mutex);
-    return shaders;
+    return publishedShaders.load(std::memory_order_acquire);
 }
 
 void Driver::RegisterShader(const Shader* shader) {
@@ -3560,6 +3548,7 @@ void Driver::RegisterShader(const Shader* shader) {
                     if (current->headerAddress == snapshot.headerAddress && current->type == snapshot.type && current->code == snapshot.code && current->header == snapshot.header && !RegisteredPreparationFailed(*current)) {
                         const auto identical = current;
                         PublishRegisteredShader(shaders, identical);
+                        publishedShaders.store(shaders, std::memory_order_release);
                         transaction.Commit();
                         return;
                     }
@@ -3636,6 +3625,7 @@ void Driver::RegisterShader(const Shader* shader) {
         if (shaders->find(DepthCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareDepthCopyPixelProgram(multisampled)));
         if (shaders->find(StencilCopyPixelProgramAddress(multisampled)) == shaders->end()) PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareStencilCopyPixelProgram(multisampled)));
     }
+    publishedShaders.store(shaders, std::memory_order_release);
     transaction.Commit();
     if (preparation != nullptr) PrepareRegisteredInBackground(published, std::move(preparation));
 }
