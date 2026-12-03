@@ -1140,6 +1140,13 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef _WIN32
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    if (start >= reinterpret_cast<std::uintptr_t>(tib->StackLimit) && start + bytes <= reinterpret_cast<std::uintptr_t>(tib->StackBase) && !GuestArena::GuestArenaContains_nid_postfix(destination, bytes)) {
+        std::memcpy(destination, source, bytes);
+        return true;
+    }
+#endif
     const RestoreErrno restore;
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;
