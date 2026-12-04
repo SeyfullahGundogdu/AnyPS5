@@ -1746,6 +1746,11 @@ struct WriteTracker {
             return cachedPage->entries[slot];
         }
 
+        void MarkPossibleDirty(std::uint64_t block) {
+            static_cast<void>((*this)[block]);
+            cachedPage->possibleDirty.set(static_cast<std::size_t>(block % PageBlocks));
+        }
+
         DriverPieces* find(std::uint64_t block) {
             return const_cast<DriverPieces*>(std::as_const(*this).find(block));
         }
@@ -1763,10 +1768,10 @@ struct WriteTracker {
                 auto& entry = (*this)[block];
                 const auto slot = static_cast<std::size_t>(block % PageBlocks);
                 const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(last - block, PageBlocks - 1 - slot)) + 1;
-                each(entry);
+                each(entry, cachedPage->possibleDirty[slot]);
                 for (std::size_t next = 1; next < count; ++next) {
                     cachedPage->present.set(slot + next);
-                    each(cachedPage->entries[slot + next]);
+                    each(cachedPage->entries[slot + next], cachedPage->possibleDirty[slot + next]);
                 }
                 block += count;
             }
@@ -1777,6 +1782,7 @@ struct WriteTracker {
         struct Page {
             std::array<DriverPieces, PageBlocks> entries{};
             std::bitset<PageBlocks> present;
+            std::bitset<PageBlocks> possibleDirty;
         };
         std::unordered_map<std::uint64_t, std::unique_ptr<Page>> pages;
         std::uint64_t cachedKey = 0;
@@ -1862,13 +1868,14 @@ struct WriteTracker {
         }
     }
 
-    static void noteWholeDriverStore(DriverPieces& entry, std::uint64_t stampGeneration, bool complete) {
+    static void noteWholeDriverStore(DriverPieces& entry, std::uint64_t stampGeneration, bool complete, bool possibleClean = false) {
         if (complete) {
             entry = DriverPieces{};
             entry.whole = stampGeneration;
             return;
         }
         entry.possibleWhole = stampGeneration;
+        if (possibleClean) return;
         if (entry.possibleDropped != 0) entry.possibleDropped = 0;
         if (std::any_of(entry.possiblePieces.begin(), entry.possiblePieces.end(), [](const DriverPiece& piece) { return piece.generation != 0 || piece.begin != 0 || piece.end != 0; })) entry.possiblePieces = {};
     }
@@ -1876,7 +1883,10 @@ struct WriteTracker {
     void noteDriverStores(std::uint64_t first, std::uint64_t last, std::uint64_t address, std::uint64_t end, std::uint64_t stampGeneration, bool complete) {
         noteDriverStore(first, address, end, stampGeneration, complete);
         if (last == first) return;
-        if (last - first > 1) driverPieces.ForEach(first + 1, last - 1, [&](DriverPieces& entry) { noteWholeDriverStore(entry, stampGeneration, complete); });
+        if (last - first > 1) driverPieces.ForEach(first + 1, last - 1, [&](DriverPieces& entry, auto dirty) {
+            noteWholeDriverStore(entry, stampGeneration, complete, !complete && !dirty);
+            if (!complete) dirty = false;
+        });
         noteDriverStore(last, address, end, stampGeneration, complete);
     }
 
@@ -1889,6 +1899,7 @@ struct WriteTracker {
             return;
         }
         auto& entry = driverPieces[block];
+        if (!complete) driverPieces.MarkPossibleDirty(block);
         auto& pieces = complete ? entry.pieces : entry.possiblePieces;
         auto& dropped = complete ? entry.dropped : entry.possibleDropped;
         DriverPiece* contained = nullptr;
