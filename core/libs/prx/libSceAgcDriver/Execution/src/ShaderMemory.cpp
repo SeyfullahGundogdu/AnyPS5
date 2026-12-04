@@ -18,6 +18,7 @@
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -475,7 +476,7 @@ std::uint64_t imageViewGeneration(void*) {
     return GuestAllocations::GuestAllocationsGeneration_nid_postfix();
 }
 
-std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
+std::uint64_t ComputePageBacking(std::uint64_t base, std::uint64_t bytes) {
     std::uint64_t mix = 1469598103934665603ull;
     const auto fold = [&](std::uint64_t value) { mix = (mix ^ value) * 1099511628211ull; };
     for (auto cursor = base; cursor < base + bytes;) {
@@ -489,6 +490,23 @@ std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
         cursor = range->address + range->bytes;
     }
     return mix;
+}
+
+std::uint64_t PageBacking(std::uint64_t base, std::uint64_t bytes) {
+    struct Cached {
+        std::uint64_t base = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t generation = 0;
+        std::uint64_t backing = 0;
+    };
+    struct PageBackingStorage {};
+    auto& cache = HostThreadLocal<std::array<Cached, 256>, PageBackingStorage>();
+    auto& slot = cache[(base >> 12u) % cache.size()];
+    const auto before = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    if (slot.generation == before && slot.base == base && slot.bytes == bytes) return slot.backing;
+    const auto backing = ComputePageBacking(base, bytes);
+    if (GuestAllocations::GuestAllocationsGeneration_nid_postfix() == before) slot = {base, bytes, before, backing};
+    return backing;
 }
 
 bool normalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity) {
