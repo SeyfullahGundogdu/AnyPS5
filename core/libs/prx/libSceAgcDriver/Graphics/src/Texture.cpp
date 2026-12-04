@@ -6061,14 +6061,28 @@ bool StorageTexture::storesWhole() const {
 bool StorageTexture::pendingUnitInside(std::uint64_t address, std::size_t bytes) const {
     static const bool pretest = std::getenv("APS5_NO_FLUSH_PRETEST") == nullptr;
     if (!pretest) return true;
-    const bool whole = storesWhole();
-    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
-        if (!layerPending[layer]) continue;
-        if (whole) return true;
+    if (!layerPending.AnyIn(0, trackedLayers)) return false;
+    if (storesWhole()) return true;
+    const auto overlapsPending = [&](std::uint32_t layer) {
         const auto begin = layerBegin(layer);
-        if (address < begin + layerBytes(layer) && begin < address + bytes) return true;
+        return layerPending[layer] && address < begin + layerBytes(layer) && begin < address + bytes;
+    };
+    const auto base = descriptor.baseAddress;
+    if (trackedLayerBytes == 0 || bytes == 0) {
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            if (overlapsPending(layer)) return true;
+        }
+        return false;
     }
-    return false;
+    const auto end = address + bytes - 1u;
+    if (end < base) return false;
+    const auto lastLayer = static_cast<std::uint64_t>(trackedLayers - 1u);
+    const auto first = static_cast<std::uint32_t>(address <= base ? 0u : std::min<std::uint64_t>((address - base) / trackedLayerBytes, lastLayer));
+    const auto last = static_cast<std::uint32_t>(std::min<std::uint64_t>((end - base) / trackedLayerBytes, lastLayer));
+    if (overlapsPending(first)) return true;
+    if (last <= first) return false;
+    if (last - first > 1u && layerPending.AnyIn(first + 1u, last - first - 1u)) return true;
+    return overlapsPending(last);
 }
 
 bool LabelTrapBypassed() {
