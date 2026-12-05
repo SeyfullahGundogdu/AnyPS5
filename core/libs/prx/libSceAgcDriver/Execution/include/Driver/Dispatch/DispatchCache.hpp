@@ -15,6 +15,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <span>
 #include <span>
@@ -81,6 +82,10 @@ struct DispatchVariant {
     std::vector<ShaderRecompiler::MemoryRegion> captured;
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
+
+    mutable std::mutex patchMutex;
+    mutable std::vector<std::shared_ptr<ShaderRecompiler::RecompileResult>> patchPool;
+    mutable std::shared_ptr<const ShaderRecompiler::RecompileResult> patchSource;
 };
 
 struct DispatchEntry {

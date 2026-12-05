@@ -56,7 +56,27 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
-    auto patched = std::make_shared<ShaderRecompiler::RecompileResult>(*variant.compiled);
+    constexpr std::size_t PatchPoolSize = 4;
+    std::shared_ptr<ShaderRecompiler::RecompileResult> patched;
+    {
+        std::lock_guard lock(variant.patchMutex);
+        if (variant.patchSource != variant.compiled) {
+            variant.patchPool.clear();
+            variant.patchSource = variant.compiled;
+        }
+        for (const auto& pooled : variant.patchPool) {
+            if (pooled.use_count() == 1) {
+                patched = pooled;
+                break;
+            }
+        }
+        if (patched == nullptr) {
+            patched = std::make_shared<ShaderRecompiler::RecompileResult>(*variant.compiled);
+            if (variant.patchPool.size() < PatchPoolSize) variant.patchPool.push_back(patched);
+        } else {
+            patched->drawKeyMemo = {};
+        }
+    }
     auto& descriptor = patched->bindings[variant.flatBinding].guestDescriptor;
     for (std::size_t k = 0; k < variant.dataPositions.size(); ++k) {
         if (variant.dataSlots[k] < descriptor.size()) descriptor[variant.dataSlots[k]] = words[variant.dataPositions[k]];
