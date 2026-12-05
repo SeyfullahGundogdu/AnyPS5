@@ -21,7 +21,7 @@ bool WrittenBufferIndex::wide(const WrittenBuffer& buffer) {
 void WrittenBufferIndex::Push(WrittenBuffer buffer) {
     const auto sequence = evicted + entries.size();
     if (wide(buffer)) {
-        wideEntries.push_back(sequence);
+        wideEntries[{buffer.begin, buffer.end}] = sequence;
     } else {
         for (auto granule = firstGranule(buffer); granule <= lastGranule(buffer); ++granule) granules[granule].push_back(sequence);
     }
@@ -32,7 +32,7 @@ void WrittenBufferIndex::Push(WrittenBuffer buffer) {
 void WrittenBufferIndex::evictOldest() {
     const auto& oldest = entries.front();
     if (wide(oldest)) {
-        wideEntries.pop_front();
+        if (const auto found = wideEntries.find({oldest.begin, oldest.end}); found != wideEntries.end() && found->second == evicted) wideEntries.erase(found);
     } else {
         for (auto granule = firstGranule(oldest); granule <= lastGranule(oldest); ++granule) {
             const auto found = granules.find(granule);
@@ -63,7 +63,9 @@ std::optional<WrittenBuffer> WrittenBufferIndex::Newest(std::uint64_t begin, std
             }
         }
     };
-    consider(wideEntries);
+    for (const auto& [range, sequence] : wideEntries) {
+        if (begin < range.second && range.first < end && (!newest || sequence > *newest)) newest = sequence;
+    }
     for (auto granule = begin >> GranuleBits; granule <= (end - 1) >> GranuleBits; ++granule) {
         if (const auto found = granules.find(granule); found != granules.end()) consider(found->second);
     }

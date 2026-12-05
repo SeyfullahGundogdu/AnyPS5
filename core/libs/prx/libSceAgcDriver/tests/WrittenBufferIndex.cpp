@@ -79,6 +79,25 @@ void MatchesLinearScan() {
     }
 }
 
+void RepeatedWideRanges() {
+    std::mt19937_64 random(0x51de);
+    WrittenBufferIndex index(16);
+    const std::uint64_t ranges[3][2] = {{Base, Base + 0x200000}, {Base + 0x100000, Base + 0x500000}, {Base + 0x800000, Base + 0xa00000}};
+    for (std::uint64_t serial = 1; serial <= 4000; ++serial) {
+        if (random() % 3 != 0) {
+            const auto& range = ranges[random() % 3];
+            index.Push(Make(range[0], range[1], serial));
+        } else {
+            const auto begin = Base + 4 * (random() % (0xb00000 / 4));
+            index.Push(Make(begin, begin + 4 * (1 + random() % 1024), serial));
+        }
+        for (int query = 0; query < 8; ++query) {
+            const auto at = Base + 4 * (random() % (0xb00000 / 4));
+            RequireSame(index, at, at + 4 * (1 + random() % 4096));
+        }
+    }
+}
+
 }
 
 int main() {
@@ -86,6 +105,7 @@ int main() {
         NewestOverlapWins();
         OldestEvicted();
         MatchesLinearScan();
+        RepeatedWideRanges();
     } catch (const std::exception& error) {
         std::cerr << "written buffer index tests failed: " << error.what() << "\n";
         return 1;

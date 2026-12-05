@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
@@ -45,7 +47,7 @@ private:
     std::size_t capacity;
     std::uint64_t evicted = 0;
     std::deque<WrittenBuffer> entries;
-    std::deque<std::uint64_t> wideEntries;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> wideEntries;
     std::unordered_map<std::uint64_t, std::deque<std::uint64_t>> granules;
 };
 
