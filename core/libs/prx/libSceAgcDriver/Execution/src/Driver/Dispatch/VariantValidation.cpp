@@ -56,7 +56,7 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
-    constexpr std::size_t PatchPoolSize = 4;
+    constexpr std::size_t PatchPoolSize = 16;
     std::shared_ptr<ShaderRecompiler::RecompileResult> patched;
     {
         std::lock_guard lock(variant.patchMutex);
