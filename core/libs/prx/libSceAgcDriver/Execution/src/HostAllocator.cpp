@@ -23,6 +23,7 @@ constexpr std::uintptr_t HeldBits = Granule - 1;
 constexpr std::size_t LargeThreadBytes = 4 * 1024 * 1024;
 constexpr std::size_t LargeClassBytes = 256 * 1024;
 constexpr std::uint32_t TrimInterval = 1u << 16;
+constexpr int SearchedBlocks = 3;
 
 constexpr std::uint16_t Depth(std::size_t sizeClass) {
     if (sizeClass >= SharedClasses) return static_cast<std::uint16_t>(std::max<std::size_t>(2, LargeClassBytes / ((sizeClass + 1) * Granule)));
@@ -220,6 +221,23 @@ void* TryAllocate(std::size_t bytes) noexcept {
             }
             if (FreeBlock* block = cache->heads[sizeClass]) {
                 FreeBlock* next = Next(block);
+                if (Held(block, sizeClass) < bytes) {
+                    FreeBlock* previous = block;
+                    for (int step = 0; step < SearchedBlocks; ++step) {
+                        FreeBlock* behind = Next(previous);
+                        if (behind == nullptr) break;
+                        if (Held(behind, sizeClass) >= bytes) {
+                            previous->link = (behind->link & ~HeldBits) | (previous->link & HeldBits);
+                            --cache->counts[sizeClass];
+                            if (sizeClass >= SharedClasses) {
+                                cache->largeBytes -= Held(behind, sizeClass);
+                                cache->touched[sizeClass] = 1;
+                            }
+                            return behind;
+                        }
+                        previous = behind;
+                    }
+                }
                 cache->heads[sizeClass] = next;
                 --cache->counts[sizeClass];
                 if (sizeClass >= SharedClasses) {

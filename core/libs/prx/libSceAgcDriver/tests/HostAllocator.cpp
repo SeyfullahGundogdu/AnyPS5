@@ -143,11 +143,33 @@ void OwnBlocksServeTheirWholeGranule(std::size_t first, std::size_t last) {
         auto* block = static_cast<unsigned char*>(OperatorNew(size));
         SizedDelete(block, size);
         auto* larger = static_cast<unsigned char*>(OperatorNew(whole));
-        Check(larger == block, "a block freed with fewer bytes than its granule still serves the whole granule");
         Check(_msize(larger) >= whole, "a block reused for its whole granule holds it");
         FillAndVerify(larger, whole, 7);
+        if (larger != block) {
+            void* same = OperatorNew(size);
+            Check(same == block, "a block freed with fewer bytes than its granule stays cached when a block with room serves the granule");
+            SizedDelete(same, size);
+        }
         SizedDelete(larger, whole);
     }
+}
+
+void RoomBehindAShortHeadServesTheRequest() {
+    OnFreshThread([] {
+        for (std::size_t whole = 32; whole <= LargestCached; whole += 16) {
+            auto* roomy = static_cast<unsigned char*>(OperatorNew(whole));
+            auto* shortHead = static_cast<unsigned char*>(OperatorNew(whole - 8));
+            SizedDelete(roomy, whole);
+            SizedDelete(shortHead, whole - 8);
+            auto* served = static_cast<unsigned char*>(OperatorNew(whole));
+            Check(served == roomy, "a block that holds the request is taken from behind a head freed with fewer bytes");
+            FillAndVerify(served, whole, 12);
+            auto* again = static_cast<unsigned char*>(OperatorNew(whole - 8));
+            Check(again == shortHead, "the head freed with fewer bytes still serves its own size");
+            std::free(again);
+            std::free(served);
+        }
+    });
 }
 
 void LibstdcxxBlocksServeOnlyTheirBytes(std::size_t first, std::size_t last) {
@@ -162,8 +184,11 @@ void LibstdcxxBlocksServeOnlyTheirBytes(std::size_t first, std::size_t last) {
         const auto whole = (bytes + 15) / 16 * 16;
         void* roomInClass = OperatorNew(whole);
         void* roomBelow = whole > 16 ? OperatorNew(whole - 16) : nullptr;
+        void* shorts[3];
+        for (auto*& shortBlock : shorts) shortBlock = OperatorNew(bytes);
         void* made = allocate(bytes);
         if (_msize(made) == bytes) ++exact;
+        for (auto* shortBlock : shorts) SizedDelete(shortBlock, bytes);
         SizedDelete(made, bytes);
         void* same = OperatorNew(bytes);
         Check(same == made, "a block libstdc++ made comes back for the bytes it holds");
@@ -610,6 +635,7 @@ int main() {
     OnFreshThread(BlocksJustPastTheLargestClassServeIt);
     InChunks(8, LargestCached, 64, OwnBlocksServeTheirWholeGranule);
     InChunks(8, LargestCached, 16, LibstdcxxBlocksServeOnlyTheirBytes);
+    RoomBehindAShortHeadServesTheRequest();
     OnFreshThread(LargeBlocksStayWithinTheirShare);
     OnFreshThread(LargeBlocksStayWithinTheirBudget);
     OnFreshThread(IdleLargeClassesAreTrimmed);
