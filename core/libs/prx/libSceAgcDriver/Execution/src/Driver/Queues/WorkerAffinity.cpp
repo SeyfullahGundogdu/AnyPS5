@@ -285,13 +285,23 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
     for (const auto cpu : reservation->others) unreserved |= std::uint64_t{1} << cpu;
     CpuTopology::UnreservedMask().store(unreserved, std::memory_order_release);
     pipelineCpus = WorkerAffinityMask() != 0 ? std::vector<std::uint32_t>{} : CpuTopology::PipelineCacheSet(sets, held);
+    static const bool workersOnCommitterCore = std::getenv("APS5_NO_WORKERS_ON_COMMITTER_CORE") == nullptr;
+    const char* workerPlace = "other CPUs of the reserved cores' last-level cache";
+    if (pipelineCpus.empty() && WorkerAffinityMask() == 0 && workersOnCommitterCore && reservations[CommitterSlot].has_value()) {
+        workerPlace = "unreserved CPUs and the draw committer's core";
+        const auto& committer = reservations[CommitterSlot]->set;
+        pipelineCpus = reservation->others;
+        for (const auto& set : sets) {
+            if (set.group == committer.group && set.core == committer.core) pipelineCpus.push_back(set.id);
+        }
+    }
     if (!pipelineCpus.empty()) {
         std::size_t kept = 0;
         for (const auto worker : workerThreads) {
             if (!OwnThread(worker) || HoldsReservation(worker)) continue;
             kept += PinTo(static_cast<pid_t>(worker), pipelineCpus) ? 1u : 0u;
         }
-        std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu other CPUs of the reserved cores' last-level cache\n", kept, pipelineCpus.size());
+        std::fprintf(stderr, "[affinity] %zu queue workers kept on the %zu %s\n", kept, pipelineCpus.size(), workerPlace);
     }
 #endif
     std::fprintf(stderr, "[affinity] %s tid=%lu -> core %u logical %u reserved (process default %s, thread %s, %zu running threads moved to the %zu other CPU sets)\n", role, CpuTopology::ThreadId(nullptr), static_cast<unsigned>(reservation->chosen.core), static_cast<unsigned>(reservation->chosen.logical), processState, thread ? "set" : "failed", moved, reservation->others.size());
