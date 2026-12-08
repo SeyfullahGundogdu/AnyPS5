@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/AddressRangeMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -9302,66 +9303,20 @@ void AppendUncovered(const std::vector<AddressRange>& ranges, const std::vector<
     }
 }
 
-std::vector<AddressRange> MergeByBegin(const std::vector<AddressRange>& left, const std::vector<AddressRange>& right) {
-    std::vector<AddressRange> merged;
-    merged.reserve(left.size() + right.size());
-    std::merge(left.begin(), left.end(), right.begin(), right.end(), std::back_inserter(merged), [](const AddressRange& first, const AddressRange& second) { return first.begin < second.begin; });
-    return merged;
-}
-
 }
 
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {
     Require(uploaded && !committed, "guest GPU address ranges are not available");
-    std::vector<ShaderRecompiler::BdaAbi::Range> result;
-    if (space != nullptr) {
-        std::vector<ShaderRecompiler::BdaAbi::Range> own;
-        std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
-        own.reserve(regions.size());
-        for (const auto& region : regions) (region.overlay ? overlays : own).push_back(addressRange(region));
-        std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
-        uncovered.reserve(own.size());
-        AppendUncovered(own, space->ranges, uncovered);
-        result = MergeByBegin(space->ranges, uncovered);
-        if (!overlays.empty()) {
-            std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
-            std::vector<ShaderRecompiler::BdaAbi::Range> cut;
-            cut.reserve(result.size() + overlays.size());
-            AppendUncovered(result, overlays, cut);
-            result = MergeByBegin(cut, overlays);
-        }
-    } else if (regionsOverlap) {
-        std::vector<ShaderRecompiler::BdaAbi::Range> live;
-        std::vector<ShaderRecompiler::BdaAbi::Range> copies;
-        for (const auto& region : regions) (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
-        std::vector<ShaderRecompiler::BdaAbi::Range> liveParts;
-        AppendDisjoint(live, liveParts);
-        std::vector<ShaderRecompiler::BdaAbi::Range> copyParts;
-        AppendDisjoint(copies, copyParts);
-        std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
-        AppendUncovered(copyParts, liveParts, uncovered);
-        result = MergeByBegin(liveParts, uncovered);
-    } else {
-        result.reserve(regions.size());
-        for (const auto& region : regions) result.push_back(addressRange(region));
-    }
-    if (writes.empty()) return applyShadowOverlays(shadowOverlays, std::move(result));
-    auto sortedWrites = writes;
-    std::sort(sortedWrites.begin(), sortedWrites.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
-    for (const auto& interval : sortedWrites) {
-        if (!intervals.empty() && interval.first <= intervals.back().second) intervals.back().second = std::max(intervals.back().second, interval.second);
-        else intervals.push_back(interval);
-    }
-    std::vector<ShaderRecompiler::BdaAbi::Range> merged;
-    merged.reserve(result.size() + intervals.size() * 2u);
-    std::size_t firstWrite = 0;
-    for (const auto& range : result) {
-        if ((range.permissions & ShaderRecompiler::BdaAbi::Write) != 0u) {
-            merged.push_back(range);
-            continue;
+    if (!writes.empty()) {
+        auto sortedWrites = writes;
+        std::sort(sortedWrites.begin(), sortedWrites.end());
+        for (const auto& interval : sortedWrites) {
+            if (!intervals.empty() && interval.first <= intervals.back().second) intervals.back().second = std::max(intervals.back().second, interval.second);
+            else intervals.push_back(interval);
         }
-        while (firstWrite < intervals.size() && intervals[firstWrite].second <= range.begin) ++firstWrite;
+    }
+    const auto split = [&](const AddressRange& range, std::size_t firstWrite, std::vector<AddressRange>& merged) {
         auto cursor = range.begin;
         const auto append = [&](std::uint64_t end, bool written) {
             if (cursor == end) return;
@@ -9407,8 +9362,42 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
             append(std::min(range.end, intervals[index].second), true);
         }
         append(range.end, false);
+    };
+    std::vector<ShaderRecompiler::BdaAbi::Range> result;
+    if (space != nullptr) {
+        std::vector<ShaderRecompiler::BdaAbi::Range> own;
+        std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
+        own.reserve(regions.size());
+        for (const auto& region : regions) (region.overlay ? overlays : own).push_back(addressRange(region));
+        std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
+        uncovered.reserve(own.size());
+        AppendUncovered(own, space->ranges, uncovered);
+        if (overlays.empty()) {
+            MergeSplitAddressRanges(space->ranges, uncovered, intervals, result, split);
+            return applyShadowOverlays(shadowOverlays, std::move(result));
+        }
+        std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+        MergeCutSplitAddressRanges(space->ranges, uncovered, overlays, intervals, result, split);
+        return applyShadowOverlays(shadowOverlays, std::move(result));
     }
-    return applyShadowOverlays(shadowOverlays, std::move(merged));
+    if (regionsOverlap) {
+        std::vector<ShaderRecompiler::BdaAbi::Range> live;
+        std::vector<ShaderRecompiler::BdaAbi::Range> copies;
+        for (const auto& region : regions) (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
+        std::vector<ShaderRecompiler::BdaAbi::Range> liveParts;
+        AppendDisjoint(live, liveParts);
+        std::vector<ShaderRecompiler::BdaAbi::Range> copyParts;
+        AppendDisjoint(copies, copyParts);
+        std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
+        AppendUncovered(copyParts, liveParts, uncovered);
+        MergeSplitAddressRanges(liveParts, uncovered, intervals, result, split);
+        return applyShadowOverlays(shadowOverlays, std::move(result));
+    }
+    std::vector<ShaderRecompiler::BdaAbi::Range> own;
+    own.reserve(regions.size());
+    for (const auto& region : regions) own.push_back(addressRange(region));
+    MergeSplitAddressRanges(own, std::span<const ShaderRecompiler::BdaAbi::Range>{}, intervals, result, split);
+    return applyShadowOverlays(shadowOverlays, std::move(result));
 }
 
 std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> GuestBufferMemory::TrySnapshotAddressSpace() noexcept {
