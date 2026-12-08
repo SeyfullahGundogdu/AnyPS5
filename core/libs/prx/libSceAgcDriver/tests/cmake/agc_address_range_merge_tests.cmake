@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_address_range_merge_tests tests/AddressRangeMerge.cpp)
+    target_include_directories(agc_address_range_merge_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler)
+    configure_windows_unwind(agc_address_range_merge_tests)
+    add_test(NAME agc_address_range_merge COMMAND agc_address_range_merge_tests)
+    set_tests_properties(agc_address_range_merge PROPERTIES TIMEOUT 60)
+endif()
