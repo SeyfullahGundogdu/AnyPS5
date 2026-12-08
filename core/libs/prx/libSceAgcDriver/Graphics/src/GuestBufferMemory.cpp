@@ -9413,9 +9413,9 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
-    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
+    if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get(), tableRanges};
     if (!shadowOverlays.empty()) return std::nullopt;
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
+    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges, nullptr};
     const auto& spaceRanges = space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
         auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
@@ -9424,7 +9424,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         }
         return true;
     });
-    if (inWritable) return CachedTable{space->serial, &space->ranges};
+    if (inWritable) return CachedTable{space->serial, &space->ranges, nullptr};
     std::vector<ShaderRecompiler::BdaAbi::Range> own;
     own.reserve(regions.size());
     for (const auto& region : regions) own.push_back(addressRange(region));
@@ -9454,7 +9454,7 @@ std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTa
         const auto inserted = space->tables.emplace(std::move(key), AddressSpace::Table{tableSerial, tableRanges, {}}).first;
         inserted->second.recent = space->tableRecency.insert(space->tableRecency.end(), &inserted->first);
     }
-    return CachedTable{tableSerial, tableRanges.get()};
+    return CachedTable{tableSerial, tableRanges.get(), tableRanges};
 }
 
 bool GuestBufferMemory::HasCopiedWrites() const {

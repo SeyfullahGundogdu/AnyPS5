@@ -29,7 +29,7 @@ namespace {
 
 struct TableEntry {
     std::uint64_t hash;
-    std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
     std::weak_ptr<Buffer> buffer;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spaceKeys;
 };
@@ -56,17 +56,18 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     const auto& first = cache.entries.front();
     if (first.hash == hash) {
         if (first.buffer.expired()) ++classes.firstExpired;
-        else if (!sameRanges(first.ranges, ranges)) ++classes.firstSameHash;
+        else if (!sameRanges(*first.ranges, ranges)) ++classes.firstSameHash;
         return;
     }
     if (first.buffer.expired()) {
         ++classes.firstExpired;
         return;
     }
-    const auto common = std::min(first.ranges.size(), ranges.size());
+    const auto& firstRanges = *first.ranges;
+    const auto common = std::min(firstRanges.size(), ranges.size());
     std::size_t at = 0;
-    while (at < common && std::memcmp(&first.ranges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
-    const auto begin = at < ranges.size() ? ranges[at].begin : at < first.ranges.size() ? first.ranges[at].begin : 0;
+    while (at < common && std::memcmp(&firstRanges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
+    const auto begin = at < ranges.size() ? ranges[at].begin : at < firstRanges.size() ? firstRanges[at].begin : 0;
     ++(begin < 0x10000000ull ? classes.firstDiffersLow : classes.firstDiffersHeap);
 }
 
@@ -451,7 +452,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
                 it = cache.entries.erase(it);
                 continue;
             }
-            if (sameRanges(it->ranges, ranges)) {
+            if (sameRanges(*it->ranges, ranges)) {
                 ++cache.hits;
                 if (serial != 0) {
                     const auto key = std::pair{serial, guardSerial};
@@ -480,7 +481,7 @@ void BdaResources::takeTable(const Context& context, const GuestBufferMemory& me
             cache.entries.clear();
             cache.device = context.device;
         }
-        auto cachedRanges = filtered.has_value() ? std::move(*filtered) : cached.has_value() ? *cached->ranges : std::move(built);
+        auto cachedRanges = filtered.has_value() ? std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(*filtered)) : cached.has_value() && cached->shared != nullptr ? cached->shared : cached.has_value() ? std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(*cached->ranges) : std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(built));
         cache.entries.push_front({hash, std::move(cachedRanges), table, {}});
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();

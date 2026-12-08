@@ -490,6 +490,7 @@ public:
     struct CachedTable {
         std::uint64_t serial;
         const std::vector<ShaderRecompiler::BdaAbi::Range>* ranges;
+        std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> shared;
     };
     std::optional<CachedTable> CachedAddressTable() const;
     static std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> TrySnapshotAddressSpace() noexcept;

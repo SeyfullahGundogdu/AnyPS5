@@ -156,7 +156,7 @@ void CheckRandom() {
     std::mt19937_64 random(20261207);
     for (int round = 0; round < 4000; ++round) {
         const bool disjoint = round % 2 == 0;
-        auto left = Sorted(random, random() % 200, disjoint, 0x10000);
+        auto left = Sorted(random, round % 10 == 0 ? 2000 + random() % 2000 : random() % 200, disjoint, 0x10000);
         auto right = Sorted(random, random() % 8, false, 0x10000 + random() % 0x40000);
         std::stable_sort(right.begin(), right.end(), [](const Range& a, const Range& b) { return a.begin < b.begin; });
         const auto writes = random() % 6 == 0 ? Intervals{} : Writes(random, 0x10000, 0x200000, random() % 7);
