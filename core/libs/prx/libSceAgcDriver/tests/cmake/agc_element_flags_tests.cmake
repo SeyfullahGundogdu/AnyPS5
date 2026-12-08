@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(agc_element_flags_tests tests/ElementFlags.cpp)
+    target_include_directories(agc_element_flags_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler)
+    configure_windows_unwind(agc_element_flags_tests)
+    add_test(NAME agc_element_flags COMMAND agc_element_flags_tests)
+    set_tests_properties(agc_element_flags PROPERTIES TIMEOUT 60)
+endif()

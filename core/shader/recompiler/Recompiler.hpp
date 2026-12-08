@@ -629,16 +629,51 @@ public:
     };
 
     ElementFlags() = default;
-    explicit ElementFlags(std::size_t size) : count(size), spill(size > InlineFlags ? size : 0u, false) {}
+    explicit ElementFlags(std::size_t size) : count(static_cast<std::uint32_t>(size)) {
+        if (size > InlineFlags) {
+            capacity = WordsFor(size);
+            words = std::make_unique<std::uint64_t[]>(capacity);
+        }
+    }
+    ElementFlags(const ElementFlags& other) : bits(other.bits), count(other.count) {
+        if (count > InlineFlags) {
+            capacity = WordsFor(count);
+            words = std::make_unique_for_overwrite<std::uint64_t[]>(capacity);
+            std::copy_n(other.words.get(), capacity, words.get());
+        }
+    }
+    ElementFlags(ElementFlags&& other) noexcept : bits(std::exchange(other.bits, 0)), count(std::exchange(other.count, 0)), capacity(std::exchange(other.capacity, 0)), words(std::move(other.words)) {}
+    ElementFlags& operator=(const ElementFlags& other) {
+        if (this == &other) return *this;
+        bits = other.bits;
+        count = other.count;
+        if (count > InlineFlags) {
+            const auto used = WordsFor(count);
+            if (capacity < used) {
+                words = std::make_unique_for_overwrite<std::uint64_t[]>(used);
+                capacity = used;
+            }
+            std::copy_n(other.words.get(), used, words.get());
+        }
+        return *this;
+    }
+    ElementFlags& operator=(ElementFlags&& other) noexcept {
+        bits = std::exchange(other.bits, 0);
+        count = std::exchange(other.count, 0);
+        capacity = std::exchange(other.capacity, 0);
+        words = std::move(other.words);
+        return *this;
+    }
     ElementFlags(std::initializer_list<bool> flags) {
+        reserve(flags.size());
         for (const bool flag : flags) push_back(flag);
     }
     std::size_t size() const { return count; }
     bool empty() const { return count == 0; }
     void reserve(std::size_t size) {
-        if (size > InlineFlags) spill.reserve(size);
+        if (size > InlineFlags) grow(WordsFor(size));
     }
-    bool operator[](std::size_t index) const { return count <= InlineFlags ? ((bits >> index) & 1u) != 0 : spill[index]; }
+    bool operator[](std::size_t index) const { return count <= InlineFlags ? ((bits >> index) & 1u) != 0 : ((words[index / 64] >> (index % 64)) & 1u) != 0; }
     reference operator[](std::size_t index) { return {*this, index}; }
     bool back() const { return (*this)[count - 1]; }
     reference back() { return {*this, count - 1}; }
@@ -652,35 +687,42 @@ public:
             ++count;
             return;
         }
-        if (count == InlineFlags) {
-            for (std::size_t index = 0; index < InlineFlags; ++index) spill.push_back(((bits >> index) & 1u) != 0);
-        }
-        spill.push_back(flag);
+        grow(WordsFor(count + 1));
+        if (count == InlineFlags) words[0] = bits;
         ++count;
+        set(count - 1, flag);
     }
     void clear() {
         bits = 0;
         count = 0;
-        spill.clear();
     }
     void assign(std::size_t size, bool flag) {
         clear();
+        reserve(size);
         for (std::size_t index = 0; index < size; ++index) push_back(flag);
     }
     void resize(std::size_t size, bool flag = false) {
         if (size < count) {
             ElementFlags kept;
+            kept.reserve(size);
             for (std::size_t index = 0; index < size; ++index) kept.push_back((*this)[index]);
             *this = std::move(kept);
             return;
         }
+        reserve(size);
         while (count < size) push_back(flag);
     }
     const_iterator begin() const { return {this, 0}; }
     const_iterator end() const { return {this, count}; }
     bool operator==(const ElementFlags& other) const {
         if (count != other.count) return false;
-        return count <= InlineFlags ? bits == other.bits : spill == other.spill;
+        if (count <= InlineFlags) return bits == other.bits;
+        const auto full = count / 64;
+        if (!std::equal(words.get(), words.get() + full, other.words.get())) return false;
+        const auto tail = count % 64;
+        if (tail == 0) return true;
+        const auto mask = (std::uint64_t{1} << tail) - 1u;
+        return ((words[full] ^ other.words[full]) & mask) == 0;
     }
     bool operator==(const std::vector<bool>& other) const {
         if (count != other.size()) return false;
@@ -695,23 +737,37 @@ public:
             for (auto rest = bits; rest != 0; rest &= rest - 1) visit(static_cast<std::size_t>(std::countr_zero(rest)));
             return;
         }
-        for (auto it = std::find(spill.begin(), spill.end(), true); it != spill.end(); it = std::find(it + 1, spill.end(), true)) visit(static_cast<std::size_t>(it - spill.begin()));
+        const auto used = WordsFor(count);
+        for (std::size_t word = 0; word < used; ++word) {
+            auto rest = words[word];
+            if (word + 1 == used && count % 64 != 0) rest &= (std::uint64_t{1} << (count % 64)) - 1u;
+            for (; rest != 0; rest &= rest - 1) visit(word * 64 + static_cast<std::size_t>(std::countr_zero(rest)));
+        }
     }
 
 private:
+    static constexpr std::size_t WordsFor(std::size_t size) { return (size + 63) / 64; }
+
+    void grow(std::size_t needed) {
+        if (needed <= capacity) return;
+        const auto grown = std::max<std::size_t>(needed, static_cast<std::size_t>(capacity) * 2u);
+        auto next = std::make_unique<std::uint64_t[]>(grown);
+        if (count > InlineFlags) std::copy_n(words.get(), WordsFor(count), next.get());
+        words = std::move(next);
+        capacity = static_cast<std::uint32_t>(grown);
+    }
+
     void set(std::size_t index, bool flag) {
-        if (count > InlineFlags) {
-            spill[index] = flag;
-            return;
-        }
-        const auto bit = std::uint64_t{1} << index;
-        bits = flag ? bits | bit : bits & ~bit;
+        auto& word = count > InlineFlags ? words[index / 64] : bits;
+        const auto bit = std::uint64_t{1} << (index % 64);
+        word = flag ? word | bit : word & ~bit;
     }
 
     static constexpr std::size_t InlineFlags = 64;
     std::uint64_t bits = 0;
-    std::size_t count = 0;
-    std::vector<bool> spill;
+    std::uint32_t count = 0;
+    std::uint32_t capacity = 0;
+    std::unique_ptr<std::uint64_t[]> words;
 };
 
 struct DescriptorBinding {
