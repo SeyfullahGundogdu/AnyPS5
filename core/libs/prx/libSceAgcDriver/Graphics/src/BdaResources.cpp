@@ -97,16 +97,29 @@ bool sameRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& left, const 
 // against every held table would cost as much as building it.
 std::uint64_t hashRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& ranges) {
     static_assert(sizeof(ShaderRecompiler::BdaAbi::Range) % sizeof(std::uint64_t) == 0);
-    std::uint64_t hash = 0x9e3779b97f4a7c15ull ^ ranges.size();
-    for (const auto& range : ranges) {
-        std::uint64_t words[sizeof(range) / sizeof(std::uint64_t)];
-        std::memcpy(words, &range, sizeof(range));
-        for (const auto word : words) {
-            hash ^= word;
-            hash *= 0xff51afd7ed558ccdull;
-            hash ^= hash >> 33u;
-        }
+    constexpr std::size_t wordsPerRange = sizeof(ShaderRecompiler::BdaAbi::Range) / sizeof(std::uint64_t);
+    constexpr std::size_t lanes = 4;
+    const auto mix = [](std::uint64_t hash, std::uint64_t word) {
+        hash ^= word;
+        hash *= 0xff51afd7ed558ccdull;
+        return hash ^ (hash >> 33u);
+    };
+    std::uint64_t lane[lanes] = {0x9e3779b97f4a7c15ull ^ ranges.size(), 0xc2b2ae3d27d4eb4full, 0x165667b19e3779f9ull, 0x27d4eb2f165667c5ull};
+    const auto* bytes = reinterpret_cast<const std::byte*>(ranges.data());
+    const std::size_t words = ranges.size() * wordsPerRange;
+    std::size_t index = 0;
+    for (; index + lanes <= words; index += lanes) {
+        std::uint64_t block[lanes];
+        std::memcpy(block, bytes + index * sizeof(std::uint64_t), sizeof(block));
+        for (std::size_t i = 0; i < lanes; ++i) lane[i] = mix(lane[i], block[i]);
     }
+    for (std::size_t i = 0; index < words; ++index, ++i) {
+        std::uint64_t word;
+        std::memcpy(&word, bytes + index * sizeof(std::uint64_t), sizeof(word));
+        lane[i] = mix(lane[i], word);
+    }
+    std::uint64_t hash = lane[0];
+    for (std::size_t i = 1; i < lanes; ++i) hash = mix(hash, lane[i]);
     return hash;
 }
 
