@@ -6965,6 +6965,15 @@ private:
     bool stampsRequested = false;
 };
 
+struct CarriedShadowCounts {
+    std::atomic<std::uint64_t> absent{0}, owner{0}, written{0}, import{0}, changed{0}, clears{0}, cleared{0}, adopted{0}, adoptedKept{0};
+};
+
+CarriedShadowCounts& CarriedCounts() {
+    static CarriedShadowCounts counts;
+    return counts;
+}
+
 void reportStaging() {
     auto& stats = Copies();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -6979,6 +6988,9 @@ void reportStaging() {
     lastStaged = staged;
     lastIn = in;
     lastOut = out;
+    auto& carried = CarriedCounts();
+    const auto take = [](std::atomic<std::uint64_t>& counter) { return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] carried shadows (10 s): %llu copied in from the previous use's shadow (cumulative); misses: absent %llu, other device or recorder or no note %llu, written on the GPU since %llu, import changed %llu, guest written since %llu; table cleared %llu times (%llu entries dropped); %llu shadows adopted as the region's buffer, %llu of them used without a copy\n", static_cast<unsigned long long>(GuestBufferMemory::CarriedShadowCopies()), take(carried.absent), take(carried.owner), take(carried.written), take(carried.import), take(carried.changed), take(carried.clears), take(carried.cleared), take(carried.adopted), take(carried.adoptedKept));
 }
 
 }
@@ -7719,6 +7731,11 @@ bool carriedShadowsEnabled() {
 
 std::atomic<std::uint64_t> carriedShadowCopies{0};
 
+bool carriedAdoptionEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_CARRIED_ADOPTION") == nullptr;
+    return enabled;
+}
+
 struct CarriedShadow {
     std::shared_ptr<Buffer> buffer;
     VkDevice device = VK_NULL_HANDLE;
@@ -7726,6 +7743,7 @@ struct CarriedShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    bool addressable = false;
 };
 
 struct CarriedShadows {
@@ -7754,6 +7772,8 @@ void clearCarriedShadows(VkDevice device) {
     }
 }
 
+bool carriedShadowCurrent(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end, const CarriedShadow& shadow);
+
 std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end) {
     if (!carriedShadowsEnabled()) return nullptr;
     auto& shadows = Carried();
@@ -7761,17 +7781,51 @@ std::shared_ptr<Buffer> takeCarriedShadow(const Context& context, const Recorder
     {
         std::lock_guard lock(shadows.mutex);
         const auto found = shadows.entries.find({begin, end});
-        if (found == shadows.entries.end()) return nullptr;
+        if (found == shadows.entries.end()) {
+            CarriedCounts().absent.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
         shadow = std::move(found->second);
         shadows.bytes -= end - begin;
         shadows.entries.erase(found);
     }
+    return carriedShadowCurrent(context, recorder, begin, end, shadow) ? shadow.buffer : nullptr;
+}
+
+std::shared_ptr<CarriedShadow> adoptCarriedShadow(const Context& context, std::uint64_t begin, std::uint64_t end, bool addressable) {
+    if (!carriedShadowsEnabled() || !carriedAdoptionEnabled()) return nullptr;
+    auto& shadows = Carried();
+    std::lock_guard lock(shadows.mutex);
+    const auto found = shadows.entries.find({begin, end});
+    if (found == shadows.entries.end() || found->second.device != context.device || found->second.addressable != addressable || found->second.buffer == nullptr) return nullptr;
+    auto adopted = std::make_shared<CarriedShadow>(std::move(found->second));
+    shadows.bytes -= end - begin;
+    shadows.entries.erase(found);
+    CarriedCounts().adopted.fetch_add(1, std::memory_order_relaxed);
+    return adopted;
+}
+
+bool carriedShadowCurrent(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end, const CarriedShadow& shadow) {
     const auto bytes = static_cast<std::size_t>(end - begin);
-    if (shadow.device != context.device || shadow.recorderId != recorder.Id() || shadow.note == 0 || recorder.NewestWriteNote(begin, bytes) != shadow.note) return nullptr;
-    if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) return nullptr;
+    auto& counts = CarriedCounts();
+    if (shadow.device != context.device || shadow.recorderId != recorder.Id() || shadow.note == 0) {
+        counts.owner.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (recorder.NewestWriteNote(begin, bytes) != shadow.note) {
+        counts.written.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) {
+        counts.import.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
-    if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) return nullptr;
-    return shadow.buffer;
+    if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) {
+        counts.changed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 struct StagedCopyBack {
@@ -8020,6 +8074,12 @@ std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool add
     const auto usage = gpuCopyUsage(context, addressable);
     region.sharedShadow = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
+    region.shadowAddressable = addressable;
+    if (auto carry = adoptCarriedShadow(context, region.begin, region.end, addressable)) {
+        auto buffer = carry->buffer;
+        region.adoptedCarry = std::move(carry);
+        return buffer;
+    }
     return stagingBuffer(context, static_cast<std::size_t>(region.end - region.begin), usage);
 }
 
@@ -8112,8 +8172,10 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
         std::lock_guard lock(shadows.mutex);
         auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
         if (inserted) shadows.bytes += bytes;
-        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation};
+        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, region.shadowAddressable};
         if (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes) {
+            CarriedCounts().clears.fetch_add(1, std::memory_order_relaxed);
+            CarriedCounts().cleared.fetch_add(shadows.entries.size(), std::memory_order_relaxed);
             shadows.entries.clear();
             shadows.bytes = 0;
         }
@@ -8191,7 +8253,14 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         }
         recorder->Keep(region->buffer);
         std::shared_ptr<Buffer> carried;
-        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+        auto adopted = std::static_pointer_cast<CarriedShadow>(std::exchange(region->adoptedCarry, nullptr));
+        if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) {
+            if (adopted == nullptr) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+            else if (adopted->buffer->Handle() == region->buffer->Handle() && carriedShadowCurrent(context, *recorder, region->begin, region->end, *adopted)) {
+                carried = adopted->buffer;
+                CarriedCounts().adoptedKept.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         if (carried != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried->Handle() != region->buffer->Handle()) {
