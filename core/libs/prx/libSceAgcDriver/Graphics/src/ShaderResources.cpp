@@ -8236,6 +8236,7 @@ std::span<const std::byte> ShaderResources::AddressTableBytes() const {
 
 bool ShaderResources::AddressTableGuardCurrent() {
     if (bda == nullptr) return true;
+    if (!guestMemory.RenewShadowRedirects()) return false;
     if (const auto cached = guestMemory.CachedAddressTable(); cached.has_value()) return bda->TableGuardCurrent(context.device, *cached->ranges);
     return bda->TableGuardCurrent(context.device, guestMemory.AddressRanges());
 }

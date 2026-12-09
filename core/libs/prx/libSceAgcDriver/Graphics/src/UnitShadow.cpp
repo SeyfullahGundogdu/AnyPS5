@@ -74,6 +74,7 @@ struct Statistics {
     std::atomic<std::uint64_t> detiledShadow{0}, detiledShadowBytes{0}, detiledImport{0}, detiledImportBytes{0}, tailPublishes{0};
     std::array<std::atomic<std::uint64_t>, ReasonCount> published{}, publishedBytes{};
     std::atomic<std::uint64_t> staleDroppedCpu{0}, staleDroppedDriver{0}, skippedInCompletion{0}, evictions{0}, lostOnRetire{0}, droppedOnRetire{0}, slabLost{0}, verified{0}, mismatches{0};
+    std::atomic<std::uint64_t> redirects{0}, redirectedBytes{0}, redirectFallbacks{0};
 };
 
 Statistics& Stats() {
@@ -234,12 +235,14 @@ std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t first
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = static_cast<VkDeviceSize>(units) * UnitBytes;
     info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (context.bufferDeviceAddress) info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
     if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &buffer) != VK_SUCCESS) return nullptr;
     VkMemoryRequirements requirements{};
     context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
-    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    const VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, nullptr, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0};
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, context.bufferDeviceAddress ? &flags : nullptr};
     allocation.allocationSize = requirements.size;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     try {
@@ -256,7 +259,12 @@ std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t first
         context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
         return nullptr;
     }
-    return std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units);
+    auto slab = std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units);
+    if (context.bufferDeviceAddress) {
+        const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+        slab->deviceAddress = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
+    }
+    return slab;
 }
 
 struct SlabCopies {
@@ -561,6 +569,104 @@ std::uint64_t UnitShadowBudget(const VkPhysicalDeviceMemoryProperties& memory, c
 bool UnitShadowEnabled() {
     static const bool enabled = std::getenv("APS5_NO_UNIT_SHADOW") == nullptr && GuestMemory::WriteWatched();
     return enabled;
+}
+
+bool ShadowRedirectEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SHADOW_REDIRECT") == nullptr;
+    return enabled && UnitShadowEnabled();
+}
+
+std::atomic<bool> redirectReadsPending{false};
+
+void NoteShadowRedirectReads() {
+    redirectReadsPending.store(true, std::memory_order_release);
+}
+
+bool TakeShadowRedirectReads() {
+    return redirectReadsPending.load(std::memory_order_acquire) && redirectReadsPending.exchange(false, std::memory_order_acq_rel);
+}
+
+std::optional<ShadowRedirects> CollectShadowRedirects(std::uint64_t address, std::uint64_t end, std::size_t limit) {
+    ShadowRedirects result;
+    if (!ShadowRedirectEnabled() || end <= address) return result;
+    auto& registry = Registry();
+    std::vector<std::shared_ptr<UnitShadow>> shadows;
+    {
+        std::lock_guard lock(registry.mutex);
+        shadows = overlapping(registry, address, end);
+    }
+    std::uint64_t bytes = 0;
+    const auto present = Recorder::Presents();
+    for (const auto& shadow : shadows) {
+        const auto begin = std::max(address, shadow->importBase);
+        const auto stop = std::min(end, shadow->ImportEnd());
+        if (stop <= begin) continue;
+        std::uint64_t walkFirst = std::numeric_limits<std::uint64_t>::max(), walkLast = 0;
+        {
+            std::lock_guard lock(registry.mutex);
+            if (shadow->liveUnits == 0) continue;
+            for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
+                if (!shadow->Live(unit)) continue;
+                walkFirst = std::min(walkFirst, unit);
+                walkLast = std::max(walkLast, unit);
+            }
+        }
+        if (walkFirst > walkLast) continue;
+        const auto walkBegin = std::max(shadow->UnitBegin(walkFirst), shadow->importBase);
+        const auto walkEnd = std::min(shadow->UnitBegin(walkLast + 1), shadow->ImportEnd());
+        if (walkEnd > walkBegin) GuestMemory::CollectWrites(walkBegin, static_cast<std::size_t>(walkEnd - walkBegin));
+        std::lock_guard lock(registry.mutex);
+        std::vector<std::uint8_t> changed, cpu;
+        changedUnits(*shadow, walkFirst, walkLast, changed, cpu);
+        for (auto unit = walkFirst; unit <= walkLast; ++unit) {
+            if (!shadow->Live(unit) || changed[static_cast<std::size_t>(unit - walkFirst)] != GuestMemory::BlockUnchanged) continue;
+            const auto& slab = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
+            if (slab == nullptr || slab->deviceAddress == 0) {
+                Stats().redirectFallbacks.fetch_add(1, std::memory_order_relaxed);
+                return std::nullopt;
+            }
+            const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
+            bool used = false;
+            for (const auto& [from, to] : shadow->produced[unit]) {
+                const auto pieceBegin = std::max({unitBegin, shadow->UnitBegin(unit) + from, begin});
+                const auto pieceEnd = std::min({unitEnd, shadow->UnitBegin(unit) + to, stop});
+                if (pieceEnd <= pieceBegin) continue;
+                const auto device = slab->deviceAddress + (unit - slab->firstUnit) * UnitBytes + (pieceBegin - shadow->UnitBegin(unit));
+                auto& ranges = result.ranges;
+                if (!ranges.empty() && ranges.back().end == pieceBegin && ranges.back().deviceAddress + (ranges.back().end - ranges.back().begin) == device) {
+                    ranges.back().end = pieceEnd;
+                } else {
+                    ranges.push_back({pieceBegin, pieceEnd, device});
+                }
+                bytes += pieceEnd - pieceBegin;
+                used = true;
+            }
+            if (!used) continue;
+            slab->lastUse = present;
+            if (result.slabs.empty() || result.slabs.back() != slab) result.slabs.push_back(slab);
+        }
+    }
+    if (result.ranges.size() > limit) {
+        Stats().redirectFallbacks.fetch_add(1, std::memory_order_relaxed);
+        return std::nullopt;
+    }
+    if (result.ranges.empty()) return result;
+    std::sort(result.ranges.begin(), result.ranges.end(), [](const ShadowRedirect& left, const ShadowRedirect& right) { return left.begin < right.begin; });
+    std::uint64_t key = 0x9e3779b97f4a7c15ull;
+    const auto mix = [&](std::uint64_t value) {
+        key ^= value + 0x9e3779b97f4a7c15ull + (key << 6u) + (key >> 2u);
+        key *= 0xbf58476d1ce4e5b9ull;
+        key ^= key >> 31u;
+    };
+    for (const auto& range : result.ranges) {
+        mix(range.begin);
+        mix(range.end);
+        mix(range.deviceAddress);
+    }
+    result.key = key == 0 ? 1 : key;
+    Stats().redirects.fetch_add(1, std::memory_order_relaxed);
+    Stats().redirectedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    return result;
 }
 
 bool ShadowVerify() {
@@ -1097,8 +1203,13 @@ std::string ShadowReport() {
         peakBytes = registry.peakBytes;
         retired = registry.retired;
     }
+    const auto redirects = take(statistics.redirects);
+    const auto redirectedBytes = take(statistics.redirectedBytes);
+    std::snprintf(text, sizeof(text), "; redirected %llu/%.1f, redirect fallbacks %llu", redirects, mib(redirectedBytes), take(statistics.redirectFallbacks));
+    std::string redirectText = text;
     std::snprintf(text, sizeof(text), " %llu/%.1f by reason {%s }, stale-dropped %llu (cpu %llu, driver %llu), skipped-in-completion %llu, slabs %llu live %.1f MiB / peak %.1f MiB, evictions %llu, slab lost %llu, retired %llu, dropped on retire %llu, lost on retire %llu", publishedTotal, mib(publishedBytesTotal), reasons.c_str(), cpuDropped + driverDropped, cpuDropped, driverDropped, take(statistics.skippedInCompletion), liveSlabs, mib(liveBytes), mib(peakBytes), take(statistics.evictions), take(statistics.slabLost), retired, take(statistics.droppedOnRetire), take(statistics.lostOnRetire));
     line += text;
+    line += redirectText;
     if (ShadowVerify()) {
         std::snprintf(text, sizeof(text), ", verified %llu, mismatches %llu", take(statistics.verified), take(statistics.mismatches));
         line += text;

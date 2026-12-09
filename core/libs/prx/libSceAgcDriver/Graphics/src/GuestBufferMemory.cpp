@@ -7538,7 +7538,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (profile) copyUs += microsecondsSince(copyStart);
     }
     if (addressable) StoreDepthExpandWrites(context);
-    if (heapsEnd > heapsBegin) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
+    shadowRedirects.reset();
+    if (heapsEnd > heapsBegin && !redirectShadows(recorder, heapsBegin, heapsEnd)) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
     addAddressStoreSpans();
     publishIntoMirrors();
@@ -8527,6 +8528,69 @@ void AppendUncovered(const std::vector<AddressRange>& ranges, const std::vector<
     }
 }
 
+}
+
+bool GuestBufferMemory::redirectShadows(Recorder* recorder, std::uint64_t begin, std::uint64_t end) {
+    if (recorder == nullptr || !ShadowRedirectEnabled() || !AnyShadowedOverlaps(begin, static_cast<std::size_t>(end - begin))) return false;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    auto written = writes;
+    std::sort(written.begin(), written.end());
+    std::pair<std::uint64_t, std::uint64_t> pending{0, 0};
+    const auto publishWritten = [&] {
+        const auto from = std::max(pending.first, begin);
+        const auto to = std::min(pending.second, end);
+        if (to > from) StorageTexture::PublishShadowsOnly(from, static_cast<std::size_t>(to - from), PublishScope::Whole, "address-based heaps");
+    };
+    for (const auto& interval : written) {
+        if (pending.second > pending.first && interval.first <= pending.second) {
+            pending.second = std::max(pending.second, interval.second);
+            continue;
+        }
+        publishWritten();
+        pending = interval;
+    }
+    publishWritten();
+    auto collected = CollectShadowRedirects(begin, end, redirectLimit());
+    if (!collected.has_value()) return false;
+    if (collected->ranges.empty()) return true;
+    redirectSpan = {begin, end};
+    shadowRedirects = std::make_shared<const ShadowRedirects>(std::move(*collected));
+    noteRedirectReads(*recorder);
+    return true;
+}
+
+std::size_t GuestBufferMemory::redirectLimit() {
+    static const std::size_t limit = [] {
+        const char* text = std::getenv("APS5_SHADOW_REDIRECT_RANGES");
+        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{4096};
+    }();
+    return limit;
+}
+
+bool GuestBufferMemory::RenewShadowRedirects() {
+    if (shadowRedirects == nullptr) return true;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr) return false;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    const auto collected = CollectShadowRedirects(redirectSpan.first, redirectSpan.second, redirectLimit());
+    if (!collected.has_value() || collected->key != shadowRedirects->key) return false;
+    noteRedirectReads(*recorder);
+    return true;
+}
+
+void GuestBufferMemory::noteRedirectReads(Recorder& recorder) const {
+    VkAccessFlags covered = 0;
+    const auto commands = recorder.Commands(&covered);
+    constexpr BarrierMask leading{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    if (!Recorder::ElideCovered(Recorder::CommandClass::ShadowPublish, leading, covered)) {
+        RecordMemoryBarrier(context, commands, leading.srcStage, leading.dstStage, leading.srcAccess, leading.dstAccess);
+        Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
+        recorder.MarkCovered(leading.dstAccess);
+    } else {
+        recorder.MarkCovered(covered);
+    }
+    for (const auto& slab : shadowRedirects->slabs) recorder.Keep(slab);
+    NoteShadowRedirectReads();
 }
 
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {

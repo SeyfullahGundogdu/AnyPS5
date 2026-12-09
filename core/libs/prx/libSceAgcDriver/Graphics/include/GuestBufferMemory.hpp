@@ -395,6 +395,8 @@ private:
     std::atomic<std::uint64_t> largest{0};
 };
 
+struct ShadowRedirects;
+
 class GuestBufferMemory {
 public:
     explicit GuestBufferMemory(const Context& context);
@@ -471,6 +473,13 @@ public:
         std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> shared;
     };
     std::optional<CachedTable> CachedAddressTable() const;
+    // The address-based reads UploadFinish served from unit shadow slabs, for the BDA table; null
+    // when none.
+    const ShadowRedirects* ShadowRedirectRanges() const { return shadowRedirects.get(); }
+    // A reuse of this build: its redirects still name the shadow's current bytes (collected again,
+    // under the GpuMutex), and the reuse's reads are ordered and kept like the build's; false when
+    // they changed (the build is then rebuilt).
+    bool RenewShadowRedirects();
     static std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> TrySnapshotAddressSpace() noexcept;
     // The registered memory an address-based build maps, shared by consecutive builds (see
     // GuestBufferMemory.cpp): its lease and the sorted, immutable regions of the ranges served in
@@ -718,6 +727,11 @@ private:
     bool regionsOverlap = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
+    std::shared_ptr<const ShadowRedirects> shadowRedirects;
+    bool redirectShadows(Recorder* recorder, std::uint64_t begin, std::uint64_t end);
+    void noteRedirectReads(Recorder& recorder) const;
+    static std::size_t redirectLimit();
+    std::pair<std::uint64_t, std::uint64_t> redirectSpan{0, 0};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;

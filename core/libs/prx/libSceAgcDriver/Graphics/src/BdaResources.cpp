@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "ImageTableAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
@@ -23,6 +24,17 @@
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+namespace {
+
+std::uint64_t redirectGuard(std::uint64_t guard, const ShadowRedirects* redirects) {
+    if (redirects == nullptr) return guard;
+    auto mixed = guard ^ (redirects->key + 0x9e3779b97f4a7c15ull + (guard << 6u) + (guard >> 2u));
+    mixed *= 0xbf58476d1ce4e5b9ull;
+    return (mixed ^ (mixed >> 31u)) | (std::uint64_t{1} << 63u);
+}
+
+}
 
 namespace {
 
@@ -371,6 +383,8 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     const auto& addressRanges = cached.has_value() ? *cached->ranges : built;
     const auto serial = cached.has_value() ? cached->serial : 0;
     auto guardSerial = MultisampleTargetRangeGeneration();
+    const auto* redirects = memory.ShadowRedirectRanges();
+    auto cacheGuard = redirectGuard(guardSerial, redirects);
     if (tableCacheEnabled() && serial != 0) {
         auto& cache = Tables();
         std::lock_guard lock(cache.mutex);
@@ -379,7 +393,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             cache.device = context.device;
         }
         for (auto it = cache.entries.begin(); it != cache.entries.end(); ++it) {
-            const auto key = std::pair{serial, guardSerial};
+            const auto key = std::pair{serial, cacheGuard};
             if (std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key) == it->spaceKeys.end()) continue;
             if (auto shared = it->buffer.lock(); shared != nullptr) {
                 tableBytes = shared->Bytes().size();
@@ -396,7 +410,11 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     }
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
-    const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
+    cacheGuard = redirectGuard(guardSerial, redirects);
+    const auto& unredirected = filtered.has_value() ? *filtered : addressRanges;
+    std::optional<std::vector<ShaderRecompiler::BdaAbi::Range>> redirected;
+    if (redirects != nullptr) redirected = ApplyShadowRedirects(unredirected, redirects->ranges);
+    const auto& ranges = redirected.has_value() ? *redirected : unredirected;
     Require(ranges.size() <= std::numeric_limits<std::uint32_t>::max(), "BDA table range count overflow");
     Require(ranges.size() <= (std::numeric_limits<std::size_t>::max() - sizeof(ShaderRecompiler::BdaAbi::Header)) / sizeof(ShaderRecompiler::BdaAbi::Range), "BDA table size overflow");
     tableBytes = sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size() * sizeof(ShaderRecompiler::BdaAbi::Range);
@@ -433,7 +451,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
             if (sameRanges(*it->ranges, ranges)) {
                 ++cache.hits;
                 if (serial != 0) {
-                    const auto key = std::pair{serial, guardSerial};
+                    const auto key = std::pair{serial, cacheGuard};
                     auto found = std::find(it->spaceKeys.begin(), it->spaceKeys.end(), key);
                     if (found != it->spaceKeys.end()) it->spaceKeys.erase(found);
                     it->spaceKeys.push_back(key);
@@ -461,7 +479,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         }
         auto cachedRanges = filtered.has_value() ? std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(*filtered)) : cached.has_value() && cached->shared != nullptr ? cached->shared : cached.has_value() ? std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(*cached->ranges) : std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(std::move(built));
         cache.entries.push_front({hash, std::move(cachedRanges), table, {}});
-        if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
+        if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, cacheGuard);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }
 }
