@@ -100,6 +100,16 @@ void Driver::wakeQueueZeroForCompletions() {
     changed.notify_all();
 }
 
+void Driver::NoteQueue0PipelineEmptied() {
+    if (!Graphics::StorageTexture::AnyPending()) return;
+    {
+        std::lock_guard lock(mutex);
+        if (!queue0WaitsIdle) return;
+        idleEpoch.fetch_add(1, std::memory_order_release);
+    }
+    changed.notify_all();
+}
+
 std::uint64_t Driver::submitFlipWork(std::uint32_t queue) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
@@ -274,8 +284,10 @@ void Driver::run(std::uint32_t id) noexcept {
                             continue;
                         }
                         if (id == 0) queue0Dormant.store(true, std::memory_order_relaxed);
+                        if (id == 0) queue0WaitsIdle = true;
                         const auto idleEpochAtWait = idleEpoch.load(std::memory_order_acquire);
                         changed.wait(lock, [&] { return ready() || (id == 0 && (idleEpoch.load(std::memory_order_acquire) != idleEpochAtWait || completionsPending())); });
+                        if (id == 0) queue0WaitsIdle = false;
                         if (id == 0) queue0Dormant.store(false, std::memory_order_relaxed);
                         continue;
                     }

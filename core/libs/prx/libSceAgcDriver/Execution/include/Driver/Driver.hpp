@@ -138,6 +138,7 @@ public:
     static bool AnyPendingSpan(std::uint64_t address, std::size_t bytes);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
+    void NoteQueue0PipelineEmptied();
     static void SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMemorySnapshot>));
 
 private:
@@ -577,6 +578,7 @@ private:
     std::atomic<std::uint32_t> orderHolders{0};
     std::atomic<std::uint32_t> runningWorkers{0};
     std::atomic<std::uint64_t> idleEpoch{0};
+    bool queue0WaitsIdle = false;
     std::atomic<std::uint64_t> queue0Awaited{0};
     std::atomic<std::uint32_t> flipsAhead{0};
     std::map<std::uint32_t, std::uint32_t> flipsReadying;
