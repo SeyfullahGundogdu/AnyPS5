@@ -13,11 +13,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <span>
 #include <mutex>
 #include <stdexcept>
 
@@ -96,11 +98,13 @@ struct UnitShadow {
     std::vector<std::uint64_t> generation;
     std::vector<std::uint8_t> published;
     std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> produced;
+    std::vector<std::uint8_t> producedWhole;
     // Slab k covers units [k * SlabUnits(), (k + 1) * SlabUnits()), made on demand; a failed
     // allocation is not retried before the noted present.
     std::vector<std::shared_ptr<ShadowSlab>> slabs;
     std::vector<std::uint64_t> slabFailedUntil;
     std::uint32_t liveUnits = 0;
+    std::vector<std::uint64_t> liveBits;
 
     std::uint64_t Units() const { return generation.size(); }
     std::uint64_t UnitBegin(std::uint64_t unit) const { return base + unit * UnitBytes; }
@@ -109,9 +113,42 @@ struct UnitShadow {
     // The unit's bytes inside the import.
     std::pair<std::uint64_t, std::uint64_t> UnitRange(std::uint64_t unit) const { return {std::max(UnitBegin(unit), importBase), std::min(UnitBegin(unit + 1), ImportEnd())}; }
     bool Live(std::uint64_t unit) const { return generation[unit] != 0 && published[unit] == 0; }
+    std::span<const std::pair<std::uint32_t, std::uint32_t>> Produced(std::uint64_t unit) const {
+        static constexpr std::pair<std::uint32_t, std::uint32_t> whole{0u, static_cast<std::uint32_t>(UnitBytes)};
+        if (producedWhole[static_cast<std::size_t>(unit)] != 0) return {&whole, 1};
+        return produced[static_cast<std::size_t>(unit)];
+    }
+    void NoteLive(std::uint64_t unit) {
+        const auto bit = std::uint64_t{1} << (unit % 64u);
+        auto& word = liveBits[static_cast<std::size_t>(unit / 64u)];
+        word = Live(unit) ? word | bit : word & ~bit;
+    }
+    std::uint64_t NextLive(std::uint64_t unit, std::uint64_t last) const {
+        while (unit <= last) {
+            const auto word = liveBits[static_cast<std::size_t>(unit / 64u)] >> (unit % 64u);
+            if (word != 0) return std::min(unit + static_cast<std::uint64_t>(std::countr_zero(word)), last + 1u);
+            unit = (unit / 64u + 1u) * 64u;
+        }
+        return last + 1u;
+    }
+    std::uint64_t PreviousLive(std::uint64_t unit, std::uint64_t first) const {
+        while (unit >= first) {
+            const auto word = liveBits[static_cast<std::size_t>(unit / 64u)] << (63u - unit % 64u);
+            if (word != 0) {
+                const auto found = unit - static_cast<std::uint64_t>(std::countl_zero(word));
+                return found >= first ? found : std::numeric_limits<std::uint64_t>::max();
+            }
+            if (unit < 64u) break;
+            unit = unit / 64u * 64u - 1u;
+        }
+        return std::numeric_limits<std::uint64_t>::max();
+    }
     void Recount() {
         std::uint32_t live = 0;
-        for (std::uint64_t unit = 0; unit < Units(); ++unit) live += Live(unit) ? 1u : 0u;
+        for (std::uint64_t unit = 0; unit < Units(); ++unit) {
+            NoteLive(unit);
+            live += Live(unit) ? 1u : 0u;
+        }
         liveUnits = live;
     }
 };
@@ -210,7 +247,9 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     const auto units = (import.base + import.bytes - shadow->base + UnitBytes - 1) / UnitBytes;
     shadow->generation.assign(static_cast<std::size_t>(units), 0);
     shadow->published.assign(static_cast<std::size_t>(units), 0);
+    shadow->liveBits.assign(static_cast<std::size_t>((units + 63u) / 64u), 0);
     shadow->produced.assign(static_cast<std::size_t>(units), {});
+    shadow->producedWhole.assign(static_cast<std::size_t>(units), 0);
     const auto slabs = (units + SlabUnits() - 1) / SlabUnits();
     shadow->slabs.assign(static_cast<std::size_t>(slabs), nullptr);
     shadow->slabFailedUntil.assign(static_cast<std::size_t>(slabs), 0);
@@ -445,6 +484,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
             if (changed[k] == GuestMemory::BlockWritten) {
                 // Newer bytes reached the import since the retile: the slab's are dead.
                 shadow->generation[unit] = 0;
+                shadow->NoteLive(unit);
                 ++ended;
                 (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -453,12 +493,13 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
             const auto& slab = shadow->slabs[slabIndex];
             if (slab == nullptr) {
                 shadow->generation[unit] = 0;
+                shadow->NoteLive(unit);
                 ++ended;
                 continue;
             }
             const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
             bool copied = false;
-            for (const auto& [from, to] : shadow->produced[unit]) {
+            for (const auto& [from, to] : shadow->Produced(unit)) {
                 const auto begin = std::max(unitBegin, shadow->UnitBegin(unit) + from);
                 const auto end = std::min(unitEnd, shadow->UnitBegin(unit) + to);
                 if (end <= begin) continue;
@@ -475,6 +516,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 copied = true;
             }
             shadow->published[unit] = 1;
+            shadow->NoteLive(unit);
             ++ended;
             if (!copied) continue;
             slab->lastUse = Recorder::Presents();
@@ -601,25 +643,23 @@ std::optional<ShadowRedirects> CollectShadowRedirects(std::uint64_t address, std
         const auto begin = std::max(address, shadow->importBase);
         const auto stop = std::min(end, shadow->ImportEnd());
         if (stop <= begin) continue;
-        std::uint64_t walkFirst = std::numeric_limits<std::uint64_t>::max(), walkLast = 0;
+        std::uint64_t walkFirst = 0, walkLast = 0;
         {
             std::lock_guard lock(registry.mutex);
             if (shadow->liveUnits == 0) continue;
-            for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
-                if (!shadow->Live(unit)) continue;
-                walkFirst = std::min(walkFirst, unit);
-                walkLast = std::max(walkLast, unit);
-            }
+            const auto lastUnit = shadow->UnitOf(stop - 1);
+            walkFirst = shadow->NextLive(shadow->UnitOf(begin), lastUnit);
+            if (walkFirst > lastUnit) continue;
+            walkLast = shadow->PreviousLive(lastUnit, walkFirst);
         }
-        if (walkFirst > walkLast) continue;
         const auto walkBegin = std::max(shadow->UnitBegin(walkFirst), shadow->importBase);
         const auto walkEnd = std::min(shadow->UnitBegin(walkLast + 1), shadow->ImportEnd());
         if (walkEnd > walkBegin) GuestMemory::CollectWrites(walkBegin, static_cast<std::size_t>(walkEnd - walkBegin));
         std::lock_guard lock(registry.mutex);
         std::vector<std::uint8_t> changed, cpu;
         changedUnits(*shadow, walkFirst, walkLast, changed, cpu);
-        for (auto unit = walkFirst; unit <= walkLast; ++unit) {
-            if (!shadow->Live(unit) || changed[static_cast<std::size_t>(unit - walkFirst)] != GuestMemory::BlockUnchanged) continue;
+        for (auto unit = shadow->NextLive(walkFirst, walkLast); unit <= walkLast; unit = shadow->NextLive(unit + 1u, walkLast)) {
+            if (changed[static_cast<std::size_t>(unit - walkFirst)] != GuestMemory::BlockUnchanged) continue;
             const auto& slab = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
             if (slab == nullptr || slab->deviceAddress == 0) {
                 Stats().redirectFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -627,7 +667,7 @@ std::optional<ShadowRedirects> CollectShadowRedirects(std::uint64_t address, std
             }
             const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
             bool used = false;
-            for (const auto& [from, to] : shadow->produced[unit]) {
+            for (const auto& [from, to] : shadow->Produced(unit)) {
                 const auto pieceBegin = std::max({unitBegin, shadow->UnitBegin(unit) + from, begin});
                 const auto pieceEnd = std::min({unitEnd, shadow->UnitBegin(unit) + to, stop});
                 if (pieceEnd <= pieceBegin) continue;
@@ -1056,8 +1096,10 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                     produced.clear();
                 }
                 AddProducedSpan(produced, from, to);
+                shadow->producedWhole[static_cast<std::size_t>(unit)] = produced.size() == 1 && produced.front().first == 0 && produced.front().second >= UnitBytes ? 1 : 0;
                 shadow->generation[unit] = generation;
                 shadow->published[unit] = 0;
+                shadow->NoteLive(unit);
                 current->lastUse = present;
             }
         }
