@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -181,6 +182,38 @@ static void RunR128TextureTests() {
     Require(clampedView.width == 256u && clampedView.mipCount == 9u && clampedView.minLod == 64u, "reading a 128-bit T# from its resident levels must move its MIN_LOD clamp with the base level");
     clamped.minLod = 256u;
     Require(DecodeTextureResource(pack(clamped)).minLod == 0u, "a MIN_LOD clamp below the base level must vanish when read from the resident levels");
+}
+
+static void RunUnmappedArrayViewTests() {
+    alignas(65536) static std::array<std::uint8_t, 65536> registered{};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(registered.data(), registered.size(), true, false, true);
+    }
+    GuestTextureResource view{};
+    view.baseAddress = 0x7e0000000000ull;
+    view.width = 2560;
+    view.height = 1440;
+    view.format = 20;
+    view.mipCount = 1;
+    view.dimension = TextureDimension::k2DArray;
+    view.tileMode = TextureTileMode::kR64KBX;
+    view.baseArray = 2;
+    view.depthOrLastArray = 5248;
+    Require(SurfaceGuestBytes(view) >= (1ull << 30u), "the unmapped view test needs a view of at least 1 GiB");
+    const auto slice = UnmappedArrayViewSlice(view);
+    Require(slice.baseAddress == view.baseAddress && slice.baseArray == 2u && slice.depthOrLastArray == 2u, "a huge array view starting in no registered allocation was not read as its first slice");
+    auto small = view;
+    small.depthOrLastArray = 3;
+    Require(UnmappedArrayViewSlice(small).depthOrLastArray == 3u, "an array view under 1 GiB in no registered allocation was clamped");
+    auto mapped = view;
+    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered.data());
+    Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
+    auto plain = view;
+    plain.dimension = TextureDimension::k2D;
+    plain.baseArray = 0;
+    plain.depthOrLastArray = 0;
+    Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
 }
 
 void RunGuestTextureResourceTests() {
@@ -887,4 +920,5 @@ void RunGuestTextureResourceTests() {
     }
 
     RunRememberedRejectionTests();
+    RunUnmappedArrayViewTests();
 }
