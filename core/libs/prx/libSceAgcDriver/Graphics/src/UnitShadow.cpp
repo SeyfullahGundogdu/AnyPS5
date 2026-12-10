@@ -76,7 +76,7 @@ struct Statistics {
     std::atomic<std::uint64_t> detiledShadow{0}, detiledShadowBytes{0}, detiledImport{0}, detiledImportBytes{0}, tailPublishes{0};
     std::array<std::atomic<std::uint64_t>, ReasonCount> published{}, publishedBytes{};
     std::atomic<std::uint64_t> staleDroppedCpu{0}, staleDroppedDriver{0}, skippedInCompletion{0}, evictions{0}, lostOnRetire{0}, droppedOnRetire{0}, slabLost{0}, verified{0}, mismatches{0};
-    std::atomic<std::uint64_t> redirects{0}, redirectedBytes{0}, redirectFallbacks{0};
+    std::atomic<std::uint64_t> redirects{0}, redirectedBytes{0}, redirectFallbacks{0}, redirectMemoHits{0}, redirectMemoMismatches{0};
 };
 
 Statistics& Stats() {
@@ -187,8 +187,15 @@ struct LiveRangesTag {};
 alignas(64) std::atomic<std::uint64_t> liveSerial{0};
 AtomicSharedPtr<const LiveRanges> publishedLive;
 
+std::uint64_t registryEpoch = 1;
+
+void registryChanged() {
+    ++registryEpoch;
+}
+
 void liveChanged() {
     liveSerial.fetch_add(1, std::memory_order_release);
+    registryChanged();
 }
 
 VkDeviceSize SlabBytes(const ShadowSlab& slab) {
@@ -254,6 +261,7 @@ std::shared_ptr<UnitShadow> findOrCreate(Shadows& registry, const Context& conte
     shadow->slabs.assign(static_cast<std::size_t>(slabs), nullptr);
     shadow->slabFailedUntil.assign(static_cast<std::size_t>(slabs), 0);
     registry.byBase.emplace(import.base, shadow);
+    registryChanged();
     return shadow;
 }
 
@@ -628,14 +636,111 @@ bool TakeShadowRedirectReads() {
     return redirectReadsPending.load(std::memory_order_acquire) && redirectReadsPending.exchange(false, std::memory_order_acq_rel);
 }
 
+bool RedirectMemoEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SHADOW_REDIRECT_MEMO") == nullptr;
+    return enabled;
+}
+
+bool RedirectMemoVerify() {
+    static const bool verify = std::getenv("APS5_SHADOW_REDIRECT_MEMO_VERIFY") != nullptr;
+    return verify;
+}
+
+struct RedirectMemo {
+    std::uint64_t epoch = 0;
+    std::size_t limit = 0;
+    std::vector<GuestMemory::UnchangedQuery> walks;
+    std::vector<ShadowRedirect> ranges;
+    std::vector<std::weak_ptr<ShadowSlab>> slabs;
+    std::uint64_t key = 0;
+};
+
+std::map<std::pair<std::uint64_t, std::uint64_t>, RedirectMemo>& RedirectMemos() {
+    static std::map<std::pair<std::uint64_t, std::uint64_t>, RedirectMemo> memos;
+    return memos;
+}
+
+std::optional<ShadowRedirects> collectShadowRedirects(std::uint64_t address, std::uint64_t end, std::size_t limit, RedirectMemo* memo);
+
+std::optional<ShadowRedirects> memoizedShadowRedirects(std::uint64_t address, std::uint64_t end, std::size_t limit) {
+    auto& registry = Registry();
+    const auto key = std::pair{address, end};
+    std::vector<GuestMemory::UnchangedQuery> walks;
+    std::uint64_t epoch = 0;
+    {
+        std::lock_guard lock(registry.mutex);
+        const auto found = RedirectMemos().find(key);
+        if (found != RedirectMemos().end() && found->second.epoch == registryEpoch && found->second.limit == limit) {
+            walks = found->second.walks;
+            epoch = found->second.epoch;
+        }
+    }
+    if (epoch != 0) {
+        for (const auto& walk : walks) GuestMemory::CollectWrites(walk.address, walk.bytes);
+        std::optional<ShadowRedirects> hit;
+        {
+            std::lock_guard lock(registry.mutex);
+            const auto found = RedirectMemos().find(key);
+            if (found != RedirectMemos().end() && found->second.epoch == epoch && registryEpoch == epoch && GuestMemory::UnchangedSinceAll(found->second.walks)) {
+                ShadowRedirects result;
+                result.ranges = found->second.ranges;
+                result.key = found->second.key;
+                result.slabs.reserve(found->second.slabs.size());
+                for (const auto& weak : found->second.slabs) {
+                    auto slab = weak.lock();
+                    if (slab == nullptr) break;
+                    result.slabs.push_back(std::move(slab));
+                }
+                if (result.slabs.size() == found->second.slabs.size()) {
+                    const auto present = Recorder::Presents();
+                    for (const auto& slab : result.slabs) slab->lastUse = present;
+                    hit = std::move(result);
+                }
+            }
+        }
+        if (hit.has_value()) {
+            Stats().redirectMemoHits.fetch_add(1, std::memory_order_relaxed);
+            Stats().redirects.fetch_add(1, std::memory_order_relaxed);
+            if (RedirectMemoVerify()) {
+                const auto fresh = collectShadowRedirects(address, end, limit, nullptr);
+                if (!fresh.has_value() || fresh->key != hit->key) {
+                    Stats().redirectMemoMismatches.fetch_add(1, std::memory_order_relaxed);
+                    std::fprintf(stderr, "[shadow] redirect memo mismatch over 0x%llx-0x%llx: memo key %llx, fresh %s %llx\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(end), static_cast<unsigned long long>(hit->key), fresh.has_value() ? "key" : "fallback", static_cast<unsigned long long>(fresh.has_value() ? fresh->key : 0));
+                    return fresh;
+                }
+            }
+            return hit;
+        }
+    }
+    RedirectMemo memo;
+    auto result = collectShadowRedirects(address, end, limit, &memo);
+    if (!result.has_value() || result->ranges.empty() || memo.epoch == 0) return result;
+    std::lock_guard lock(registry.mutex);
+    if (registryEpoch != memo.epoch) return result;
+    auto& memos = RedirectMemos();
+    if (memos.size() >= 4096) memos.clear();
+    memo.limit = limit;
+    memo.ranges = result->ranges;
+    memo.key = result->key;
+    memo.slabs.assign(result->slabs.begin(), result->slabs.end());
+    memos[key] = std::move(memo);
+    return result;
+}
+
 std::optional<ShadowRedirects> CollectShadowRedirects(std::uint64_t address, std::uint64_t end, std::size_t limit) {
+    if (!ShadowRedirectEnabled() || end <= address) return ShadowRedirects{};
+    if (RedirectMemoEnabled()) return memoizedShadowRedirects(address, end, limit);
+    return collectShadowRedirects(address, end, limit, nullptr);
+}
+
+std::optional<ShadowRedirects> collectShadowRedirects(std::uint64_t address, std::uint64_t end, std::size_t limit, RedirectMemo* memo) {
     ShadowRedirects result;
-    if (!ShadowRedirectEnabled() || end <= address) return result;
     auto& registry = Registry();
     std::vector<std::shared_ptr<UnitShadow>> shadows;
     {
         std::lock_guard lock(registry.mutex);
         shadows = overlapping(registry, address, end);
+        if (memo != nullptr) memo->epoch = registryEpoch;
     }
     std::uint64_t bytes = 0;
     const auto present = Recorder::Presents();
@@ -655,6 +760,7 @@ std::optional<ShadowRedirects> CollectShadowRedirects(std::uint64_t address, std
         const auto walkBegin = std::max(shadow->UnitBegin(walkFirst), shadow->importBase);
         const auto walkEnd = std::min(shadow->UnitBegin(walkLast + 1), shadow->ImportEnd());
         if (walkEnd > walkBegin) GuestMemory::CollectWrites(walkBegin, static_cast<std::size_t>(walkEnd - walkBegin));
+        if (memo != nullptr && walkEnd > walkBegin) memo->walks.push_back({walkBegin, static_cast<std::size_t>(walkEnd - walkBegin), GuestMemory::WriteGeneration()});
         std::lock_guard lock(registry.mutex);
         std::vector<std::uint8_t> changed, cpu;
         changedUnits(*shadow, walkFirst, walkLast, changed, cpu);
@@ -936,6 +1042,7 @@ std::optional<ShadowDestination> ShadowDestinationFor(const Context& context, co
         }
         if (shadow->slabs[slabIndex] == nullptr) {
             shadow->slabs[slabIndex] = slab;
+            registryChanged();
             registry.liveBytes += SlabBytes(*slab);
             registry.peakBytes = std::max(registry.peakBytes, registry.liveBytes);
             ++registry.liveSlabs;
@@ -1101,6 +1208,7 @@ void MarkShadowed(const HostImport& import, std::span<const ShadowedRange> range
                 shadow->published[unit] = 0;
                 shadow->NoteLive(unit);
                 current->lastUse = present;
+                registryChanged();
             }
         }
         if (turnedLive) liveChanged();
@@ -1247,7 +1355,7 @@ std::string ShadowReport() {
     }
     const auto redirects = take(statistics.redirects);
     const auto redirectedBytes = take(statistics.redirectedBytes);
-    std::snprintf(text, sizeof(text), "; redirected %llu/%.1f, redirect fallbacks %llu", redirects, mib(redirectedBytes), take(statistics.redirectFallbacks));
+    std::snprintf(text, sizeof(text), "; redirected %llu/%.1f (memo hits %llu, mismatches %llu), redirect fallbacks %llu", redirects, mib(redirectedBytes), take(statistics.redirectMemoHits), take(statistics.redirectMemoMismatches), take(statistics.redirectFallbacks));
     std::string redirectText = text;
     std::snprintf(text, sizeof(text), " %llu/%.1f by reason {%s }, stale-dropped %llu (cpu %llu, driver %llu), skipped-in-completion %llu, slabs %llu live %.1f MiB / peak %.1f MiB, evictions %llu, slab lost %llu, retired %llu, dropped on retire %llu, lost on retire %llu", publishedTotal, mib(publishedBytesTotal), reasons.c_str(), cpuDropped + driverDropped, cpuDropped, driverDropped, take(statistics.skippedInCompletion), liveSlabs, mib(liveBytes), mib(peakBytes), take(statistics.evictions), take(statistics.slabLost), retired, take(statistics.droppedOnRetire), take(statistics.lostOnRetire));
     line += text;
