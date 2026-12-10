@@ -290,6 +290,13 @@ private:
     static bool copyKnownValues();
     static bool storedKnownValues();
     static bool knownValueVerify();
+    struct CopyKernelCall {
+        enum class Kind : std::uint8_t { Hashed, Indexed, Table, Wide, Stream } kind = Kind::Stream;
+        std::array<std::uint32_t, 3> groups{};
+        std::vector<std::uint32_t> userData;
+    };
+    std::optional<CopyKernelCall> matchCopyKernel(QueueState& queue, std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute);
+    bool runCopyKernel(const CopyKernelCall& call, std::uint32_t queueId, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress);
     bool copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress);
     void traceCopyRefused(const VulkanDevice::CopyOutcome& outcome, std::uint64_t source, std::uint64_t destination, std::size_t bytes, const std::shared_ptr<VulkanDevice>& localDevice);
     static bool traceCopy();

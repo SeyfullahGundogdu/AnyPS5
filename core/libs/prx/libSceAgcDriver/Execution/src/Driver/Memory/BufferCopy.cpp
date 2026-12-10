@@ -183,13 +183,44 @@ bool Driver::knownValueVerify() {
     return verify;
 }
 
+std::optional<Driver::CopyKernelCall> Driver::matchCopyKernel(QueueState& queue, std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute) {
+    using Kind = CopyKernelCall::Kind;
+    CopyKernelCall call;
+    if (matchesCopyKernel(code, userData, compute)) call.kind = Kind::Hashed;
+    else if (MatchesIndexedCopyKernel(code, userData, compute)) call.kind = Kind::Indexed;
+    else if (MatchesTableCopyKernel(code, userData, compute)) call.kind = Kind::Table;
+    else if (MatchesWideTableCopyKernel(code, userData, compute)) call.kind = Kind::Wide;
+    else if (MatchesStreamCopyKernel(code, userData, compute)) call.kind = Kind::Stream;
+    else return std::nullopt;
+    call.groups = {packet[1], packet[2], packet[3]};
+    if ((packet[4] & 0x20u) != 0) {
+        for (std::uint32_t axis = 0; axis < 3; ++axis) {
+            const auto threads = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
+            call.groups[axis] = ThreadDimensionGroups(call.groups[axis], threads);
+        }
+    }
+    if (call.groups[1] != 1 || call.groups[2] != 1 || (call.kind == Kind::Wide && (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0)) {
+        const auto now = std::chrono::steady_clock::now();
+        countCopy(CopyShape, 0, now, now);
+        return std::nullopt;
+    }
+    call.userData = userData;
+    return call;
+}
+
 bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<const std::uint32_t> packet, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress) {
-    const bool hashed = matchesCopyKernel(code, userData, compute);
-    const bool indexed = !hashed && MatchesIndexedCopyKernel(code, userData, compute);
-    const bool table = !hashed && !indexed && MatchesTableCopyKernel(code, userData, compute);
-    const bool wide = !hashed && !indexed && !table && MatchesWideTableCopyKernel(code, userData, compute);
-    const bool stream = !hashed && !indexed && !table && !wide;
-    if (stream && !MatchesStreamCopyKernel(code, userData, compute)) return false;
+    const auto call = matchCopyKernel(queue, packet, code, userData, compute);
+    return call.has_value() && runCopyKernel(*call, queueId, localDevice, programAddress);
+}
+
+bool Driver::runCopyKernel(const CopyKernelCall& call, std::uint32_t queueId, const std::shared_ptr<VulkanDevice>& localDevice, std::uint64_t programAddress) {
+    using Kind = CopyKernelCall::Kind;
+    const bool indexed = call.kind == Kind::Indexed;
+    const bool table = call.kind == Kind::Table;
+    const bool wide = call.kind == Kind::Wide;
+    const bool stream = call.kind == Kind::Stream;
+    const auto& userData = call.userData;
+    const auto& groups = call.groups;
     const auto started = std::chrono::steady_clock::now();
     static const std::size_t cpuMax = [] {
         if (std::getenv("APS5_NO_CPU_COPY") != nullptr) return std::size_t{0};
@@ -204,17 +235,6 @@ bool Driver::copyBuffer(QueueState& queue, std::uint32_t queueId, std::span<cons
     auto source = table || wide ? std::uint64_t{0} : base(0);
     auto destination = table || wide ? std::uint64_t{0} : base(4);
     const auto record = stream || table || wide ? std::uint64_t{0} : base(8);
-    std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
-    if ((packet[4] & 0x20u) != 0) {
-        for (std::uint32_t axis = 0; axis < 3; ++axis) {
-            const auto threads = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
-            groups[axis] = ThreadDimensionGroups(groups[axis], threads);
-        }
-    }
-    if (groups[1] != 1 || groups[2] != 1 || (wide && (packet[4] & 0x20u) != 0 && packet[1] % 64u != 0)) {
-        countCopy(CopyShape, 0, started, started);
-        return false;
-    }
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto locked = std::chrono::steady_clock::now();

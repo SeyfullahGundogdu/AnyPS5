@@ -119,7 +119,7 @@ void Round(std::uint32_t stale, std::uint32_t fresh) {
     const auto taken = Taken();
     const auto drains = DrawPipeline::DrainRequestsByOpcode(DispatchOpcode);
     Submit(CopyDispatch());
-    WaitUntil([&] { return Taken() != taken || DrawPipeline::DrainRequestsByOpcode(DispatchOpcode) != drains; }, "the copy to drain the held pipeline or run");
+    WaitUntil([&] { return Taken() != taken || DrawPipeline::DrainRequestsByOpcode(DispatchOpcode) != drains || DrawPipeline::QueuedItems() >= 3; }, "the copy to drain the held pipeline, run or queue behind it");
     released->store(true, std::memory_order_release);
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Destination), Bytes);
