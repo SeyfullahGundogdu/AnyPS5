@@ -185,10 +185,13 @@ static void RunR128TextureTests() {
 }
 
 static void RunUnmappedArrayViewTests() {
-    alignas(65536) static std::array<std::uint8_t, 65536> registered{};
+    constexpr std::size_t registeredBytes = 65536;
+    static std::array<std::uint8_t, registeredBytes * 2> backing{};
+    const auto backingAddress = reinterpret_cast<std::uintptr_t>(backing.data());
+    auto* const registered = backing.data() + ((registeredBytes - backingAddress % registeredBytes) % registeredBytes);
     {
         GuestAllocations::Mutation mutation;
-        mutation.Add(registered.data(), registered.size(), true, false, true);
+        mutation.Add(registered, registeredBytes, true, false, true);
     }
     GuestTextureResource view{};
     view.baseAddress = 0x7e0000000000ull;
@@ -207,7 +210,7 @@ static void RunUnmappedArrayViewTests() {
     small.depthOrLastArray = 3;
     Require(UnmappedArrayViewSlice(small).depthOrLastArray == 3u, "an array view under 1 GiB in no registered allocation was clamped");
     auto mapped = view;
-    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered.data());
+    mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
     Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
     auto plain = view;
     plain.dimension = TextureDimension::k2D;
