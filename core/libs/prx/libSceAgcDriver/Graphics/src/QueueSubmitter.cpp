@@ -1,13 +1,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <atomic>
 #include <condition_variable>
-#include <cstdio>
 #include <cstdlib>
 #include <deque>
-#include <exception>
 #include <mutex>
 
 namespace AgcDriver::Graphics::QueueSubmitter {
@@ -23,6 +22,7 @@ struct State {
     unsigned waiters = 0;
     std::atomic<std::uint64_t> pending{0};
     std::atomic<std::uint64_t> submitted{0};
+    std::atomic<int> failure{VK_SUCCESS};
 };
 
 State& Shared() {
@@ -30,7 +30,7 @@ State& Shared() {
     return *state;
 }
 
-void submit(const Job& job) {
+VkResult submit(const Job& job) {
     VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submission.commandBufferCount = 1;
     submission.pCommandBuffers = &job.commands;
@@ -49,11 +49,7 @@ void submit(const Job& job) {
         timelineInfo.pSignalSemaphoreValues = &job.signalValue;
     }
     if (job.wait != VK_NULL_HANDLE || job.signal != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
-    const auto result = job.submit(job.queue, 1, &submission, job.fence);
-    if (result != VK_SUCCESS) {
-        std::fprintf(stderr, "[agc] vkQueueSubmit recorder on the submit thread failed: Vulkan result %d\n", static_cast<int>(result));
-        std::terminate();
-    }
+    return job.submit(job.queue, 1, &submission, job.fence);
 }
 
 void run(State& state) {
@@ -66,7 +62,13 @@ void run(State& state) {
         state.jobs.pop_front();
         state.busy = true;
         lock.unlock();
-        submit(job);
+        if (state.failure.load(std::memory_order_acquire) == VK_SUCCESS) {
+            const auto result = submit(job);
+            if (result != VK_SUCCESS) {
+                state.failure.store(result, std::memory_order_release);
+                if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
+            }
+        }
         lock.lock();
         state.busy = false;
         state.submitted.fetch_add(1, std::memory_order_relaxed);
@@ -78,12 +80,13 @@ void run(State& state) {
 }
 
 bool Enabled() {
-    static const bool enabled = std::getenv("APS5_ASYNC_SUBMIT") != nullptr;
+    static const bool enabled = std::getenv("APS5_NO_ASYNC_SUBMIT") == nullptr;
     return enabled;
 }
 
 void Enqueue(const Job& job) {
     auto& state = Shared();
+    Check(static_cast<VkResult>(state.failure.load(std::memory_order_acquire)), "vkQueueSubmit recorder");
     {
         std::lock_guard lock(state.mutex);
         if (!state.started) {

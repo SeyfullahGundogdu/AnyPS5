@@ -232,6 +232,7 @@ struct Context {
     bool drawInputsInPlace = true;
     std::size_t drawInputsInPlaceBelow = 0;
     bool discreteGpu = false;
+    bool asyncSubmit = false;
     bool integratedGpu = false;
     bool hostPointerImport = true;
     bool dmaBufImport = false;

@@ -5251,6 +5251,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.drawInputsInPlace = state->drawInputsInPlace;
     context.drawInputsInPlaceBelow = state->drawInputsInPlaceBelow;
     context.discreteGpu = state->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    context.asyncSubmit = Graphics::QueueSubmitter::Enabled();
     context.integratedGpu = state->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     context.provokingVertexModePerPipeline = state->provokingVertexModePerPipeline;
     context.drawIndirectCount = state->drawIndirectCount;

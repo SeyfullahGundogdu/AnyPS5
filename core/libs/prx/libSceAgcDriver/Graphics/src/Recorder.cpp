@@ -5080,7 +5080,7 @@ void Recorder::Submit() {
     DestroyDeferredAtIdle(context);
     const auto submitStart = std::chrono::steady_clock::now();
     batch->submitStarted.store(true, std::memory_order_release);
-    if (QueueSubmitter::Enabled()) {
+    if (context.asyncSubmit) {
         QueueSubmitter::Enqueue({function(queueSubmit, "vkQueueSubmit"), context.queue, batch->commands, batch->fence, hold, holdValue, holdStage, timeline, timeline != VK_NULL_HANDLE ? serial : 0});
     } else {
         const auto result = function(queueSubmit, "vkQueueSubmit")(context.queue, 1, &submission, batch->fence);
