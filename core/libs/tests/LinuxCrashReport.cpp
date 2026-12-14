@@ -65,6 +65,12 @@ void Load() {
     *target = 1;
 }
 
+[[gnu::noinline]] void WriteNearNullWithPointers() {
+    static std::uint64_t inner[8] = {0x2222222222222220ull, 0x2222222222222221ull, 0x2222222222222222ull, 0x2222222222222223ull, 0x2222222222222224ull, 0x2222222222222225ull, 0x2222222222222226ull, 0x2222222222222227ull};
+    static std::uint64_t outer[8] = {reinterpret_cast<std::uint64_t>(inner), 0x1111111111111111ull, 0x1111111111111112ull, 0x1111111111111113ull, 0x1111111111111114ull, 0x1111111111111115ull, 0x1111111111111116ull, 0x1111111111111117ull};
+    asm volatile("mov %0, %%rbx\n\tmovl $1, 0x18" : : "r"(outer) : "rbx", "memory");
+}
+
 [[gnu::noinline]] void Trap() {
     __builtin_trap();
 }
@@ -177,6 +183,7 @@ void Scenario(const std::string& name) {
         raise(SIGILL);
         return;
     }
+    if (name == "pointed") setenv("APS5_CRASH_INDIRECT_MEMORY", "1", 1);
     if (name == "ignored") {
         struct sigaction action{};
         action.sa_handler = SIG_IGN;
@@ -205,6 +212,7 @@ void Scenario(const std::string& name) {
         close(redirect);
     }
     if (name == "near-null" || name == "logged" || name == "redirected") WriteNearNull();
+    if (name == "pointed") WriteNearNullWithPointers();
     if (name == "trap") Trap();
     if (name == "locked-monitorx") asm volatile(".byte 0xf0, 0x0f, 0x01, 0xfa");
     if (name == "guest-abort") asm volatile("int $0x45");
@@ -393,6 +401,9 @@ int main(int argc, char** argv) {
         Expect(Has(fault, "  rax 0x") && Has(fault, " r15 0x"), "fault registers missing");
         Expect(Has(fault, "  frame chain from rbp:") && Has(fault, "  stack words that point at code, from rsp:"), "fault stack missing");
         Expect(!Has(fault, "  guest "), "memory fault misidentified as guest interrupt");
+        const auto pointed = run("pointed", SIGSEGV);
+        Expect(Has(pointed, " 0x1111111111111111 0x1111111111111112 0x1111111111111113 0x1111111111111114 0x1111111111111115 0x1111111111111116 0x1111111111111117"), "the words rbx points at are missing");
+        Expect(Has(pointed, "  [[rbx+0x0]] @") && Has(pointed, " 0x2222222222222220 0x2222222222222221 0x2222222222222222 0x2222222222222223 0x2222222222222224 0x2222222222222225 0x2222222222222226 0x2222222222222227"), "the words behind the first rbx word are missing");
         const auto trap = run("trap", SIGILL);
         Expect(Has(trap, "[libc] fatal SIGILL"), "trap report missing");
         Expect(!Has(trap, "AMD-only instruction"), "trap named as an AMD-only instruction");

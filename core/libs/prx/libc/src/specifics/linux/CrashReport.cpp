@@ -9,6 +9,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/syscall.h>
@@ -37,6 +38,7 @@ struct sigaction g_previous[std::size(FatalSignals)]{};
 Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
+bool g_indirectMemory = false;
 std::atomic<bool> g_reporting{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
 
@@ -226,6 +228,26 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
         for (std::size_t column = index; column < index + 4; ++column) line.Text(" ").Text(Registers[column].name).Text(" ").Hex(static_cast<std::uint64_t>(registers[Registers[column].index]), 16);
         line.Write();
     }
+    static constexpr struct {
+        const char* name;
+        int index;
+    } Pointers[] = {{"rax", REG_RAX}, {"rbx", REG_RBX}, {"rcx", REG_RCX}, {"rdx", REG_RDX}, {"rsi", REG_RSI}, {"rdi", REG_RDI}, {"r12", REG_R12}, {"r13", REG_R13}, {"r14", REG_R14}, {"r15", REG_R15}};
+    for (const auto& pointer : Pointers) {
+        const auto value = static_cast<std::uint64_t>(registers[pointer.index]);
+        std::uint64_t words[8];
+        if (value < 0x10000 || value % 8 != 0 || !ReadMemory(value, words, sizeof(words))) continue;
+        line.Text("  [").Text(pointer.name).Text("]");
+        for (const auto word : words) line.Text(" ").Hex(word, 16);
+        line.Write();
+        if (!g_indirectMemory) continue;
+        for (std::size_t index = 0; index < std::size(words); ++index) {
+            std::uint64_t content[8];
+            if (words[index] < 0x10000 || IsCode(words[index]) || !ReadMemory(words[index], content, sizeof(content))) continue;
+            line.Text("  [[").Text(pointer.name).Text("+").Hex(index * sizeof(words[0])).Text("]] @").Hex(words[index], 16);
+            for (const auto word : content) line.Text(" ").Hex(word, 16);
+            line.Write();
+        }
+    }
     line.Text("  frame chain from rbp:").Write();
     for (int depth = 1; depth <= FrameLimit && rbp != 0 && rbp % 8 == 0; ++depth) {
         std::uint64_t next = 0;
@@ -328,6 +350,8 @@ const bool g_installed = [] {
             return false;
         }
     }
+    const char* indirect = std::getenv("APS5_CRASH_INDIRECT_MEMORY");
+    g_indirectMemory = indirect != nullptr && indirect[0] != '\0';
     for (std::size_t slot = 0; slot < std::size(FatalSignals); ++slot) {
         if (sigaction(FatalSignals[slot], nullptr, &g_previous[slot]) != 0) continue;
         const auto& previous = g_previous[slot];
