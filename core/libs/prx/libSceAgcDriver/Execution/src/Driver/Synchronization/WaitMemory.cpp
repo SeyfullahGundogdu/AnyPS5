@@ -463,7 +463,11 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
     } blocked{*this, queue};
     static const bool pauseSpin = std::getenv("APS5_NO_PAUSE_SPIN") == nullptr;
     static const bool storeHeldResults = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") == nullptr;
-    const auto spinLimit = queue == 0 ? std::chrono::microseconds(1500) : std::chrono::microseconds(100);
+    static const auto otherQueueSpin = std::chrono::microseconds([] {
+        const char* text = std::getenv("APS5_WAIT_SPIN_US");
+        return text != nullptr ? std::clamp<long long>(std::strtoll(text, nullptr, 10), 0, 10000) : 0LL;
+    }());
+    const auto spinLimit = queue == 0 ? std::chrono::microseconds(1500) : otherQueueSpin;
     const auto spinStart = std::chrono::steady_clock::now();
     bool spinning = pauseSpin;
     std::uint32_t polls = 0;
