@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libc/include/PreciseWait.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -368,6 +369,26 @@ void Driver::execute(Submission& submission) {
                 recent.Record(cursor);
                 cursor = nextCursor;
                 continue;
+            }
+            static const bool waitBeside = std::getenv("APS5_WAIT_BESIDE_PIPELINE") != nullptr;
+            if (waitBeside && !DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes)) {
+                bool satisfied = false;
+                while (DrawPipeline::Queue0().Busy()) {
+                    if (Pm4::WaitSatisfiedUnchecked(packet)) {
+                        satisfied = true;
+                        break;
+                    }
+                    PreciseSpinPause();
+                }
+                if (satisfied && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
+                    bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
+                    ++waitOutcomes().besidePipeline;
+                    gateOpened() = true;
+                    noteLabelPass(packet, submission.queue);
+                    recent.Record(cursor);
+                    cursor = nextCursor;
+                    continue;
+                }
             }
         }
         timing.Mark("pipeline_prepare");
