@@ -1,10 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -50,8 +52,8 @@ void LogOnce(const char* role, const std::string& text) {
 
 #if defined(__APPLE__)
 
-void Raise(const char* role) {
-    if (RequestedMode() == ThreadPriorityMode::Realtime) {
+void Raise(const char* role, bool realtime) {
+    if (realtime) {
         mach_timebase_info_data_t timebase{};
         mach_timebase_info(&timebase);
         const auto ticks = [&](std::uint64_t nanos) {
@@ -241,6 +243,29 @@ bool RtkitProperty(const char* name, std::int64_t& value, std::string& failure) 
     return ok;
 }
 
+const NicePlan& PlannedNice() {
+    static const NicePlan plan = [] {
+        errno = 0;
+        const int mainNice = getpriority(PRIO_PROCESS, static_cast<id_t>(getpid()));
+        const int processNice = errno == 0 ? mainNice : 0;
+        int directFloor = 20;
+        rlimit limit{};
+        if (getrlimit(RLIMIT_NICE, &limit) == 0) directFloor = limit.rlim_cur == RLIM_INFINITY ? -20 : std::max(-20, 20 - static_cast<int>(std::min<rlim_t>(limit.rlim_cur, 40)));
+        std::optional<int> rtkitFloor;
+        std::int64_t minNice = 0;
+        std::string failure;
+        if (RtkitProperty("MinNiceLevel", minNice, failure)) rtkitFloor = static_cast<int>(std::clamp<std::int64_t>(minNice, -20, 19));
+        const char* text = std::getenv("APS5_THREAD_NICE");
+        const auto requested = text != nullptr && *text != '\0' ? std::optional<int>(std::atoi(text)) : std::nullopt;
+        const auto planned = PlanNice(processNice, directFloor, rtkitFloor, requested);
+        const auto floorText = "RLIMIT_NICE allows " + std::to_string(directFloor) + ", rtkit " + (rtkitFloor.has_value() ? std::to_string(*rtkitFloor) : "unreachable");
+        if (planned.refusal.empty()) LogOnce("driver threads", "nice " + std::to_string(planned.nice) + (planned.rtkit ? " via rtkit" : "") + (requested.has_value() ? " from APS5_THREAD_NICE" : "") + " (process nice " + std::to_string(processNice) + "; " + floorText + ")");
+        else LogOnce("driver threads", planned.refusal + " (" + floorText + ")");
+        return planned;
+    }();
+    return plan;
+}
+
 bool PrepareRealtime(std::uint32_t priority, const char* role, std::string& failure) {
     std::int64_t maxPriority = 0;
     std::int64_t maxRttime = 0;
@@ -278,10 +303,40 @@ bool PrepareRealtime(std::uint32_t priority, const char* role, std::string& fail
     return true;
 }
 
-void Raise(const char* role) {
+std::string ShortenSlice(std::uint64_t tid) {
+#if defined(SYS_sched_getattr) && defined(SYS_sched_setattr)
+    static const int sliceUs = std::max(0, EnvInt("APS5_THREAD_SLICE_US", 100));
+    if (sliceUs == 0) return {};
+    struct {
+        std::uint32_t size;
+        std::uint32_t policy;
+        std::uint64_t flags;
+        std::int32_t nice;
+        std::uint32_t priority;
+        std::uint64_t runtime;
+        std::uint64_t deadline;
+        std::uint64_t period;
+        std::uint32_t utilMin;
+        std::uint32_t utilMax;
+    } attr{};
+    static_assert(sizeof(attr) == 56);
+    constexpr std::uint64_t ResetOnFork = 0x01;
+    if (syscall(SYS_sched_getattr, tid, &attr, sizeof(attr), 0) != 0 || attr.policy != SCHED_OTHER) return ", slice unchanged";
+    attr.size = sizeof(attr);
+    attr.flags &= ResetOnFork;
+    attr.runtime = static_cast<std::uint64_t>(sliceUs) * 1000;
+    if (syscall(SYS_sched_setattr, tid, &attr, 0) != 0) return std::string(", slice refused: ") + std::strerror(errno);
+    return ", slice " + std::to_string(sliceUs) + " us";
+#else
+    static_cast<void>(tid);
+    return {};
+#endif
+}
+
+void Raise(const char* role, bool realtime) {
     const auto tid = static_cast<std::uint64_t>(syscall(SYS_gettid));
     std::string failure;
-    if (RequestedMode() == ThreadPriorityMode::Realtime) {
+    if (realtime) {
         const std::uint32_t priority = static_cast<std::uint32_t>(std::max(1, std::min(99, EnvInt("APS5_THREAD_RT", 10))));
         if (!PrepareRealtime(priority, role, failure) || !RtkitCall("MakeThreadRealtimeWithPID", tid, DbusTypeUint32, &priority, failure)) {
             throw std::runtime_error(std::string("APS5_THREAD_PRIORITY=rt: ") + role + " realtime refused: " + failure);
@@ -290,17 +345,29 @@ void Raise(const char* role) {
         LogOnce(role, std::string(policy == SCHED_FIFO ? "SCHED_FIFO " : "SCHED_RR ") + std::to_string(priority) + " via rtkit");
         return;
     }
-    const std::int32_t nice = static_cast<std::int32_t>(std::max(-20, std::min(19, EnvInt("APS5_THREAD_NICE", -10))));
-    if (!RtkitCall("MakeThreadHighPriorityWithPID", tid, DbusTypeInt32, &nice, failure)) {
-        throw std::runtime_error(std::string("APS5_THREAD_PRIORITY=high: ") + role + " nice " + std::to_string(nice) + " refused: " + failure);
+    const auto& plan = PlannedNice();
+    if (!plan.refusal.empty()) throw std::runtime_error(std::string("APS5_THREAD_PRIORITY: ") + role + " " + plan.refusal);
+    const std::int32_t nice = plan.nice;
+    errno = 0;
+    const int current = getpriority(PRIO_PROCESS, static_cast<id_t>(tid));
+    if (errno == 0 && current == nice) {
+        LogOnce(role, "nice " + std::to_string(nice) + " inherited" + ShortenSlice(tid));
+        return;
     }
-    LogOnce(role, "nice " + std::to_string(nice) + " via rtkit");
+    if (!plan.rtkit && setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice) == 0) {
+        LogOnce(role, "nice " + std::to_string(nice) + ShortenSlice(tid));
+        return;
+    }
+    if (!RtkitCall("MakeThreadHighPriorityWithPID", tid, DbusTypeInt32, &nice, failure)) {
+        throw std::runtime_error(std::string("APS5_THREAD_PRIORITY: ") + role + " nice " + std::to_string(nice) + " refused: " + failure);
+    }
+    LogOnce(role, "nice " + std::to_string(nice) + " via rtkit" + ShortenSlice(tid));
 }
 
 #else
 
-void Raise(const char* role) {
-    const int priority = RequestedMode() == ThreadPriorityMode::Realtime ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_HIGHEST;
+void Raise(const char* role, bool realtime) {
+    const int priority = realtime ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_HIGHEST;
     if (!SetThreadPriority(GetCurrentThread(), priority)) {
         throw std::runtime_error(std::string("APS5_THREAD_PRIORITY: ") + role + " SetThreadPriority failed (error " + std::to_string(GetLastError()) + ")");
     }
@@ -312,10 +379,33 @@ void Raise(const char* role) {
 }
 
 ThreadPriorityMode ParseThreadPriorityMode(const char* text) {
-    if (text == nullptr || *text == '\0' || std::strcmp(text, "off") == 0) return ThreadPriorityMode::Off;
+    if (text == nullptr || *text == '\0') {
+#ifdef __linux__
+        return ThreadPriorityMode::Auto;
+#else
+        return ThreadPriorityMode::Off;
+#endif
+    }
+    if (std::strcmp(text, "off") == 0) return ThreadPriorityMode::Off;
+    if (std::strcmp(text, "auto") == 0) return ThreadPriorityMode::Auto;
     if (std::strcmp(text, "high") == 0) return ThreadPriorityMode::High;
     if (std::strcmp(text, "rt") == 0) return ThreadPriorityMode::Realtime;
-    throw std::invalid_argument(std::string("APS5_THREAD_PRIORITY=") + text + " is not off, high or rt");
+    throw std::invalid_argument(std::string("APS5_THREAD_PRIORITY=") + text + " is not off, auto, high or rt");
+}
+
+NicePlan PlanNice(int processNice, int directFloor, std::optional<int> rtkitFloor, std::optional<int> requested) {
+    if (requested.has_value()) {
+        const int nice = std::clamp(*requested, -20, 19);
+        return {nice, nice < directFloor, {}};
+    }
+    const int wanted = std::max(processNice - 10, -20);
+    if (wanted >= directFloor || directFloor <= processNice - 6) return {std::max(wanted, directFloor), false, {}};
+    if (rtkitFloor.has_value()) {
+        const int viaRtkit = std::max(wanted, *rtkitFloor);
+        if (viaRtkit < directFloor && viaRtkit < processNice) return {viaRtkit, true, {}};
+    }
+    if (directFloor < processNice) return {directFloor, false, {}};
+    return {processNice, false, "nice refused: nothing above the process's " + std::to_string(processNice) + " is grantable"};
 }
 
 RealtimePlan PlanRealtime(std::uint32_t priority, const std::optional<RtkitLimits>& rtkit, RttimeLimit current, std::uint64_t requestedUs) {
@@ -331,8 +421,22 @@ RealtimePlan PlanRealtime(std::uint32_t priority, const std::optional<RtkitLimit
 }
 
 void RaiseWorkerThreadPriority(const char* role) {
+    const auto mode = RequestedMode();
+    if (mode == ThreadPriorityMode::Off) return;
+    if (mode != ThreadPriorityMode::Auto) {
+        Raise(role, mode == ThreadPriorityMode::Realtime);
+        return;
+    }
+    TryRaiseThreadPriority(role);
+}
+
+void TryRaiseThreadPriority(const char* role) {
     if (RequestedMode() == ThreadPriorityMode::Off) return;
-    Raise(role);
+    try {
+        Raise(role, false);
+    } catch (const std::exception& error) {
+        LogOnce(role, std::string("kept its priority: ") + error.what());
+    }
 }
 
 }

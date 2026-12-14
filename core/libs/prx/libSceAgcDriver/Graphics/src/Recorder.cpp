@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4Opcodes.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -461,6 +462,7 @@ ReleaseQueue& ReleaseThreadQueue() {
 
 void ReleaseThreadMain() {
     CpuTopology::PinHelperThread("release thread");
+    AgcDriver::TryRaiseThreadPriority("release thread");
     auto& queue = ReleaseThreadQueue();
     std::unique_lock lock(queue.mutex);
     for (;;) {
@@ -1364,6 +1366,7 @@ struct Recorder::ProgressWatcher {
     ProgressWatcher(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphoresKHR waitSemaphores, PFN_vkGetSemaphoreCounterValueKHR counterValue) {
         thread = std::thread([this, device, timeline, waitSemaphores, counterValue] {
             CpuTopology::PinHelperThread("GPU progress watcher");
+            AgcDriver::TryRaiseThreadPriority("GPU progress watcher");
             std::uint64_t seen = 0;
             for (;;) {
                 const auto token = wakes.load(std::memory_order_acquire);

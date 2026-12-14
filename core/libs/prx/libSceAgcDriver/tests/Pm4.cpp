@@ -49,6 +49,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -3239,6 +3240,10 @@ void testStallPromptLockUnavailable() {
 }
 
 void testRefusedWorkerPriority() {
+#ifdef __linux__
+    const rlimit noDirectNice{0, 0};
+    check(setrlimit(RLIMIT_NICE, &noDirectNice) == 0, "RLIMIT_NICE could not be lowered");
+#endif
     alignas(8) static std::uint32_t result = 0;
     auto words = writeWord(result, 91);
     submitWords(words);
