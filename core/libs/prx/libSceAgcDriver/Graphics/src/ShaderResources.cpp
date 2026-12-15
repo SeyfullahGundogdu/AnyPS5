@@ -1051,7 +1051,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
 std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, VkComponentMapping components, std::uint64_t guestBytes, bool depthCompare, VkImageViewType multisampleViewType, bool layerRows) {
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
-    const auto resource = UnmappedArrayViewSlice(windowed);
+    const auto resource = AllocatedArrayViewLayers(UnmappedArrayViewSlice(windowed));
     if (resource.baseAddress != requested.baseAddress || resource.depthOrLastArray != windowed.depthOrLastArray) guestBytes = 0;
     if (resource.dimension == TextureDimension::k2DMsaa) {
         Require(!depthCompare, "native multisampled depth comparison sampling is not implemented");
@@ -2069,6 +2069,34 @@ std::uint64_t SampledTextureCacheBudget(const Context& context) {
     auto& cache = Textures();
     std::lock_guard lock(cache.mutex);
     return sampledBudget(context, cache);
+}
+
+GuestTextureResource AllocatedArrayViewLayers(const GuestTextureResource& resource) {
+    static const bool disabled = std::getenv("APS5_NO_ALLOCATION_VIEW_BOUND") != nullptr;
+    if (disabled || resource.depthOrLastArray <= resource.baseArray) return resource;
+    if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
+    const auto geometry = DescribeSurface(resource);
+    if (geometry.thick || geometry.levelMajor || geometry.layerBytes == 0 || geometry.layers != resource.depthOrLastArray + 1u || geometry.guestBytes < (1ull << 30u)) return resource;
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false);
+    if (range == nullptr) return resource;
+    const auto viewEnd = resource.baseAddress + geometry.guestBytes;
+    auto end = range->address + range->bytes;
+    while (end < viewEnd) {
+        const auto next = GuestAllocations::GuestAllocationsLookup_nid_postfix(end, false);
+        if (next == nullptr || next->address > end || next->address + next->bytes <= end) break;
+        end = next->address + next->bytes;
+    }
+    if (end >= viewEnd) return resource;
+    const auto backed = end - resource.baseAddress;
+    auto fitting = std::min<std::uint64_t>(geometry.layers, backed / geometry.layerBytes);
+    while (fitting != 0 && geometry.GuestLayerOffset(static_cast<std::uint32_t>(fitting - 1u)) + geometry.layerBytes > backed) --fitting;
+    if (fitting <= resource.baseArray) return resource;
+    auto bounded = resource;
+    bounded.depthOrLastArray = static_cast<std::uint32_t>(fitting - 1u);
+    static std::atomic<std::uint64_t> bounds{0};
+    const auto count = bounds.fetch_add(1) + 1;
+    if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) runs past its guest allocations at 0x%llx; read as slices %u..%u; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(geometry.guestBytes >> 20u), static_cast<unsigned long long>(end), bounded.baseArray, bounded.depthOrLastArray, static_cast<unsigned long long>(count));
+    return bounded;
 }
 
 GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource) {

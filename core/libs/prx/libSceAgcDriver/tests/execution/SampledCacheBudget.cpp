@@ -383,6 +383,42 @@ private:
     std::uint8_t* memory = nullptr;
 };
 
+void allocationBoundTests() {
+    GuestTextureResource view{};
+    view.width = 2560;
+    view.height = 1440;
+    view.format = 20;
+    view.mipCount = 1;
+    view.dimension = TextureDimension::k2DArray;
+    view.tileMode = TextureTileMode::kR64KBX;
+    view.depthOrLastArray = 79;
+    const auto geometry = DescribeSurface(view);
+    Require(geometry.guestBytes >= (1ull << 30u) && !geometry.levelMajor, "the allocation bound fixture is smaller than the views it bounds");
+    const auto layerBytes = static_cast<std::size_t>(geometry.layerBytes);
+    constexpr std::size_t alignment = 65536;
+    std::vector<std::uint8_t> backing(layerBytes * 5 + alignment);
+    auto* const first = backing.data() + (alignment - reinterpret_cast<std::uintptr_t>(backing.data()) % alignment) % alignment;
+    auto* const second = first + layerBytes * 2;
+    GuestAllocations::Mutation().Add(first, layerBytes * 2, true, true, true);
+    GuestAllocations::Mutation().Add(second, layerBytes * 2 + layerBytes / 2, true, true, true);
+    view.baseAddress = reinterpret_cast<std::uintptr_t>(first);
+    const auto bounded = AllocatedArrayViewLayers(view);
+    Require(bounded.baseAddress == view.baseAddress && bounded.baseArray == 0u && bounded.depthOrLastArray == 3u, "a huge array view was not read as the slices its adjacent guest allocations hold");
+    auto later = view;
+    later.baseArray = 2;
+    Require(AllocatedArrayViewLayers(later).depthOrLastArray == 3u, "a huge array view viewed from a later slice was not bounded by its guest allocations");
+    auto past = view;
+    past.baseArray = 4;
+    Require(AllocatedArrayViewLayers(past).depthOrLastArray == 79u, "a huge array view whose viewed slice lies past its guest allocations was changed");
+    auto small = view;
+    small.depthOrLastArray = 9;
+    Require(AllocatedArrayViewLayers(small).depthOrLastArray == 9u, "an array view under 1 GiB was bounded");
+    GuestAllocations::Mutation().Remove(second);
+    Require(AllocatedArrayViewLayers(view).depthOrLastArray == 1u, "a huge array view was not bounded by its one guest allocation");
+    GuestAllocations::Mutation().Remove(first);
+    Require(AllocatedArrayViewLayers(view).depthOrLastArray == 79u, "a huge array view in no guest allocation was bounded");
+}
+
 class PartialSurface {
 public:
     explicit PartialSurface(const Context& context, std::size_t bytes = SurfaceBytes) : context(context), span(bytes) {
@@ -2067,6 +2103,11 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             if (!lookupChangedTests(context)) return VulkanTestSkipped;
             std::puts("resource cache lookup-changed tests passed");
+            return 0;
+        }
+        if (mode == "allocation-bound") {
+            allocationBoundTests();
+            std::puts("sampled array view allocation bound tests passed");
             return 0;
         }
         if (mode == "collect-refusals") {
