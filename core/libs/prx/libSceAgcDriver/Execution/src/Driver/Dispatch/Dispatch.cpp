@@ -466,7 +466,14 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 }
             }
         }
-        if (DrawPipeline::Active() && !pipelineCandidate) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
+        if (DrawPipeline::Active() && !pipelineCandidate) {
+            const char* site = "not_candidate";
+            if (fromAhead) site = "not_candidate_ahead";
+            else if (!deferredLabels().labels.empty()) site = "not_candidate_labels";
+            else if (indirectArguments != 0 && pipelineIndirectDispatch()) site = "not_candidate_arguments";
+            else if (indirectArguments != 0) site = "not_candidate_indirect";
+            DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, site);
+        }
         if (indirectArguments == 0 && (packet[4] & 0x20u) == 0) {
             if (const auto fill = Graphics::MatchMemoryValueFill(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads, {packet[1], packet[2], packet[3]})) {
                 if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "memory_value_fill");

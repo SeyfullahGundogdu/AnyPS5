@@ -194,6 +194,9 @@ int main() {
         for (std::size_t round = 0; round < 2; ++round) {
             const auto value = 0x5a5a0000u + static_cast<std::uint32_t>(round);
             SetInput(value);
+            Arguments[0] = 0;
+            Arguments[1] = 0;
+            Arguments[2] = 0;
             std::vector<std::uint32_t> words;
             Fill(words, 1u, Arguments, 12u);
             IndirectDispatch(words);
