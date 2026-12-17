@@ -156,6 +156,11 @@ bool Driver::pipelineDispatch() {
     return DispatchItemsEnabled();
 }
 
+bool Driver::pipelineIndirectDispatch() {
+    static const bool enabled = DispatchItemsEnabled() && std::getenv("APS5_NO_PIPELINE_INDIRECT_DISPATCH") == nullptr;
+    return enabled;
+}
+
 void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments, SplitTableCallParts& split, const ShaderRecompiler::RecompileRequest& request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::array<std::uint32_t, 3>& threadGroup, const std::shared_ptr<VulkanDevice>& localDevice) {
     const auto partCount = SplitTableCallPartCount(split);
     const bool continues = SplitTableCallContinues(split);
@@ -416,6 +421,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         indirectArguments = ahead.indirectArguments;
     } else if (indirectArguments != 0 && !resolving && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) {
         indirectSource().path = IndirectFillKernel;
+        if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x16, "indirect_fill");
         const auto readStart = std::chrono::steady_clock::now();
         resolved = readDispatchArguments(submission.queue, indirectArguments, packet[4]);
         countIndirect(IndirectFillKernel, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
@@ -426,7 +432,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (indirectArguments == 0 && (packet[4] & 0x2u) != 0) {
         partialGroups = Pm4::PartialGroupThreads({packet[1], packet[2], packet[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
     }
-    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && (CopyKernelItemsEnabled() || (!matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)));
+    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && (indirectArguments == 0 || (pipelineIndirectDispatch() && !DrawPipeline::Queue0().Overlaps(indirectArguments, 12))) && deferredLabels().labels.empty() && (CopyKernelItemsEnabled() || (!matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)));
     std::optional<CopyKernelCall> deferredCopy;
     const bool partialLastGroup = partialGroups != std::array<std::uint32_t, 3>{};
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClearCompletion;
@@ -936,6 +942,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         deferredCopy.reset();
     }
+    if (pipelined && indirectArguments != 0 && (htileClearCompletion.has_value() || htileMask.bytes != 0u)) {
+        pipelined = false;
+        itemWrites.clear();
+        if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x16, "indirect_htile");
+    }
     if (pipelined) {
         runCaptureCheckHook();
         if (capturedMemoryChanged(captured, {}, captureLinking)) {
@@ -949,7 +960,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
         itemCommits.fetch_add(1, std::memory_order_relaxed);
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, deferredCopy = std::move(deferredCopy)] {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, deferredCopy = std::move(deferredCopy), indirectArguments, threadGroup] {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(0x15, queueId);
             if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);
@@ -957,7 +968,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
             try {
                 if (deferredCopy.has_value() && runCopyKernel(*deferredCopy, queueId, localDevice, address)) return;
-                std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, false);
+                std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, indirectArguments != 0);
                 std::shared_ptr<const Recipe> builtRecipe;
                 bool writersNoted = false;
                 for (;;) {
@@ -972,13 +983,15 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     }
                     if (recipeHit != nullptr) {
                         VulkanDevice::IndirectOutcome outcome{0, 0};
-                        const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], 0, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit);
+                        const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], indirectArguments, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit, threadGroup);
                         if (recipeResult == RecipeOutcome::Rebuild) {
                             recipeHit = nullptr;
-                            VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, false);
+                            VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, indirectArguments != 0);
                             itemRebuilds.fetch_add(1, std::memory_order_relaxed);
                             continue;
                         }
+                    } else if (indirectArguments != 0) {
+                        localDevice->DispatchIndirect(compiledCommit, indirectArguments, snapshots, address, std::move(prepared), attach == nullptr ? nullptr : &builtRecipe, threadGroup, registeredViews, borderColorTable);
                     } else {
                         localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
                     }
@@ -993,7 +1006,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         builtRecipe = std::move(own);
                     }
                     attach->recipe.store(std::move(builtRecipe), std::memory_order_release);
-                    VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, false);
+                    VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, indirectArguments != 0);
                 }
             } catch (const std::exception& error) {
                 char where[64];
