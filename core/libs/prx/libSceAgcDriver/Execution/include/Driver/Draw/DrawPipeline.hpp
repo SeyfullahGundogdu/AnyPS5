@@ -181,6 +181,10 @@ public:
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
+    static void GuardStores();
+    static void UnguardStores();
+    static std::uint64_t UnorderedStores();
+    static void DelayJobsForTest(std::chrono::microseconds delay);
     static DrawFinisher& Get();
     static bool Enabled();
     static bool OnFinisherThread();
@@ -195,6 +199,7 @@ private:
     DrawFinisher() = default;
     void run();
     inline static std::atomic<std::size_t> outstanding{0};
+    inline static std::atomic<std::int64_t> jobDelayUs{0};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;

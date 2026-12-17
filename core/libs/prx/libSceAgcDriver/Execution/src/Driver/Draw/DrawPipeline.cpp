@@ -273,6 +273,36 @@ void DrawFinisher::NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits) {
     if (besideCommits) drainedBeside[std::min<std::uint32_t>(opcode, 256u)].fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+std::atomic<std::uint64_t> besideStores{0}, unorderedStores{0};
+
+void guardStore(std::uint64_t address, std::size_t bytes) {
+    if (!DrawFinisher::Busy()) return;
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) {
+        besideStores.fetch_add(1, std::memory_order_relaxed);
+        DrawFinisher::Get().Drain();
+        return;
+    }
+    if (unorderedStores.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[finisher] a store to 0x%llx+0x%zx under the GPU lock ran while the draw finisher still had draws; they may read it\n", static_cast<unsigned long long>(address), bytes);
+}
+}
+
+void DrawFinisher::GuardStores() {
+    GuestMemory::SetStoreGuard(guardStore);
+}
+
+void DrawFinisher::UnguardStores() {
+    GuestMemory::SetStoreGuard(nullptr);
+}
+
+void DrawFinisher::DelayJobsForTest(std::chrono::microseconds delay) {
+    jobDelayUs.store(delay.count(), std::memory_order_relaxed);
+}
+
+std::uint64_t DrawFinisher::UnorderedStores() {
+    return unorderedStores.load(std::memory_order_relaxed);
+}
+
 std::string DrawFinisher::DrainText() {
     constexpr std::array<const char*, static_cast<std::size_t>(DrainSite::Count)> names{"lookup", "reads", "packet", "kept draw"};
     std::string text = "; worker drains of the finisher (drained/skipped):";
@@ -293,6 +323,9 @@ std::string DrawFinisher::DrainText() {
         std::snprintf(item, sizeof(item), " 0x%02zx x%llu (%llu)", top, static_cast<unsigned long long>(count), static_cast<unsigned long long>(drainedBeside[top].exchange(0)));
         text += item;
     }
+    char stores[96];
+    std::snprintf(stores, sizeof(stores), "; worker stores beside the finisher: %llu drained, %llu unordered", static_cast<unsigned long long>(besideStores.exchange(0)), static_cast<unsigned long long>(unorderedStores.load()));
+    text += stores;
     return text;
 }
 
@@ -347,6 +380,7 @@ void DrawFinisher::run() {
             failed = failure != nullptr;
         }
         std::exception_ptr error;
+        if (const auto delay = jobDelayUs.load(std::memory_order_relaxed); delay > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay));
         try {
             if (!failed) (*job)();
         } catch (...) {

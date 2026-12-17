@@ -3351,6 +3351,11 @@ struct BreakWhenStored {
 };
 
 static std::atomic<bool> ownStoreCompare{false};
+static thread_local void (*storeGuard)(std::uint64_t, std::size_t) = nullptr;
+
+void SetStoreGuard(void (*guard)(std::uint64_t address, std::size_t bytes)) {
+    storeGuard = guard;
+}
 
 void SetOwnStoreCompare(bool compare) {
     ownStoreCompare.store(compare, std::memory_order_release);
@@ -3358,6 +3363,7 @@ void SetOwnStoreCompare(bool compare) {
 
 std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true) {
     if (bytes == 0) return 0;
+    if (storeGuard != nullptr) storeGuard(address, bytes);
     const auto pinned = pinStoreRanges(address, bytes);
     BreakProofs();
     const BreakWhenStored breakStored;
@@ -4125,7 +4131,13 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 }
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
-    if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
+    const auto hook = flushHook.load(std::memory_order_acquire);
+    if (hook == nullptr) return;
+    struct Pause {
+        void (*guard)(std::uint64_t, std::size_t) = std::exchange(storeGuard, nullptr);
+        ~Pause() { storeGuard = guard; }
+    } pause;
+    hook(address, bytes);
 }
 
 namespace {
