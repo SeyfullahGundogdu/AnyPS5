@@ -1136,7 +1136,7 @@ static void RecycleJoinedThread(Pthread* storage) {
     ReleaseThread(joined);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 // The title's job workers ("BPE JobWorkerThread CPU0".."CPU12") spin at full load on one core each.
 // Pinning them to the efficiency cores of a hybrid CPU (APS5_JOB_AFFINITY=1, with the driver's
 // worker pinning) measured 0 to -9 % at the video stage, so the default leaves them free;
@@ -1164,7 +1164,20 @@ static void ApplyJobAffinity(PthreadPrivate& thread, void* handle) {
         const auto& layout = CpuTopology::Get();
         std::fprintf(stderr, "[affinity] job worker threads -> 0x%llx (hybrid=%d efficient=0x%llx performant=0x%llx process=0x%llx)\n", static_cast<unsigned long long>(mask), layout.hybrid ? 1 : 0, static_cast<unsigned long long>(layout.efficient), static_cast<unsigned long long>(layout.performant), static_cast<unsigned long long>(layout.process));
     });
+#ifdef _WIN32
     CpuTopology::PinTraced(thread.name.c_str(), handle, mask);
+#else
+    (void)handle;
+    const auto& layout = CpuTopology::Get();
+    const auto allowed = layout.process != 0 ? mask & layout.process : mask;
+    if (allowed == 0 || thread.hostTid <= 0) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (unsigned cpu = 0; cpu < 64; ++cpu)
+        if ((allowed >> cpu) & 1u) CPU_SET(cpu, &set);
+    const bool applied = sched_setaffinity(thread.hostTid, sizeof(set), &set) == 0;
+    if (CpuTopology::Trace()) std::fprintf(stderr, "[affinity] %s tid=%d mask=0x%llx%s\n", thread.name.c_str(), thread.hostTid, static_cast<unsigned long long>(allowed), applied ? "" : " (not applied)");
+#endif
 }
 #endif
 
@@ -1237,6 +1250,7 @@ static void* StartNativeThread(void* opaque) {
 #if defined(__linux__)
         self->hostTid = static_cast<int>(gettid());
         RegisterGuestStackMapping(self);
+        if (!self->name.empty()) ApplyJobAffinity(*self, nullptr);
 #endif
         args->initialized.set_value();
     } catch (...) {
@@ -1684,6 +1698,8 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
 #ifdef _WIN32
     SetThreadDescription(static_cast<HANDLE>(thread->nativeHandle), ThreadDescription(thread->name).c_str());
     ApplyJobAffinity(*thread, thread->nativeHandle);
+#elif defined(__linux__)
+    ApplyJobAffinity(*thread, nullptr);
 #endif
     return SCE_OK;
 }
