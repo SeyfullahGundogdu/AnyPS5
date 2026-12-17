@@ -72,6 +72,21 @@ int main(int argc, char** argv) {
         worker = Allowed();
     });
     workerNoted.get_future().wait();
+    Require(before.size() >= 2, "the process may run on fewer than two processors");
+    const std::vector<int> narrowPin{before[0], before[1]};
+    std::promise<void> narrowPinned;
+    std::promise<void> narrowRelease;
+    std::vector<int> narrow;
+    std::thread narrowThread([&] {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (const auto cpu : narrowPin) CPU_SET(cpu, &set);
+        Require(sched_setaffinity(0, sizeof(set), &set) == 0, "sched_setaffinity of the narrow thread failed");
+        narrowPinned.set_value();
+        narrowRelease.get_future().wait();
+        narrow = Allowed();
+    });
+    narrowPinned.get_future().wait();
     std::vector<int> committer;
     std::vector<int> committerAfterFinisher;
     std::promise<void> reserved;
@@ -103,6 +118,14 @@ int main(int argc, char** argv) {
     thread.join();
     workerRelease.set_value();
     workerThread.join();
+    narrowRelease.set_value();
+    narrowThread.join();
+    std::vector<int> narrowExpected;
+    for (const auto cpu : narrowPin) {
+        if (Contains(afterGraphics, cpu)) narrowExpected.push_back(cpu);
+    }
+    if (narrowExpected.empty()) narrowExpected = afterGraphics;
+    Require(narrow == narrowExpected, "a reservation widened a thread pinned to fewer processors instead of keeping its processors that stay unreserved");
     const int chosen = static_cast<int>(expected->chosen.id);
     Require(Contains(committer, chosen), "the committer is not allowed its reserved processor");
     if (requested != nullptr) {
@@ -136,7 +159,7 @@ int main(int argc, char** argv) {
             }
             std::printf("graphics queue worker reserved %d, allowed %zu; %zu sibling processors, queue worker allowed %zu\n", graphicsChosen, graphics.size(), siblings, worker.size());
         }
-        std::printf("committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
+        std::printf("a thread pinned to %zu processors kept %zu; committer allowed %zu processors, reserved %d, others %zu; after the finisher reserved %d, committer allowed %zu, finisher %zu\n", narrowPin.size(), narrow.size(), committer.size(), chosen, after.size(), finisherChosen, committerAfterFinisher.size(), finisher.size());
     } else {
         std::printf("committer allowed %zu processors, reserved %d, others %zu\n", committer.size(), chosen, after.size());
     }

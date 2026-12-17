@@ -156,6 +156,17 @@ bool PinTo(pid_t thread, const std::vector<std::uint32_t>& cpus) {
     return sched_setaffinity(thread, sizeof(set), &set) == 0;
 }
 
+std::vector<std::uint32_t> KeptWithin(pid_t thread, const std::vector<std::uint32_t>& cpus) {
+    cpu_set_t current;
+    CPU_ZERO(&current);
+    if (sched_getaffinity(thread, sizeof(current), &current) != 0) return cpus;
+    std::vector<std::uint32_t> kept;
+    for (const auto cpu : cpus) {
+        if (CPU_ISSET(cpu, &current)) kept.push_back(cpu);
+    }
+    return kept.empty() ? cpus : kept;
+}
+
 bool OwnThread(unsigned long tid) {
     return access(("/proc/self/task/" + std::to_string(tid)).c_str(), F_OK) == 0;
 }
@@ -248,7 +259,7 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
             char* end = nullptr;
             const unsigned long tid = std::strtoul(entry->d_name, &end, 10);
             if (end == entry->d_name || *end != '\0' || HoldsReservation(tid)) continue;
-            if (PinTo(static_cast<pid_t>(tid), reservation->others)) ++moved;
+            if (PinTo(static_cast<pid_t>(tid), KeptWithin(static_cast<pid_t>(tid), reservation->others))) ++moved;
         }
         closedir(tasks);
     }
