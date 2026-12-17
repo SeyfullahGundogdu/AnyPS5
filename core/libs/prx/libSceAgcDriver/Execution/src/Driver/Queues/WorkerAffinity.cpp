@@ -6,7 +6,6 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -270,6 +269,14 @@ void Reserve(std::size_t slot, const char* role, std::optional<unsigned> logical
         pipelineCpus = reservation->others;
         for (const auto& set : sets) {
             if (set.group == committer.group && set.core == committer.core) pipelineCpus.push_back(set.id);
+        }
+        static const bool workersOnGraphicsSibling = std::getenv("APS5_NO_WORKERS_ON_GRAPHICS_QUEUE_SIBLING") == nullptr;
+        if (workersOnGraphicsSibling && reservations[GraphicsQueueSlot].has_value()) {
+            workerPlace = "unreserved CPUs, the draw committer's core and the graphics queue worker's sibling";
+            const auto& graphics = reservations[GraphicsQueueSlot]->set;
+            for (const auto& set : sets) {
+                if (set.group == graphics.group && set.core == graphics.core && set.id != graphics.id) pipelineCpus.push_back(set.id);
+            }
         }
     }
     if (!pipelineCpus.empty()) {
