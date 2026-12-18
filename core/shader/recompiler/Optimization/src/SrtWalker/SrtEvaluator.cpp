@@ -269,6 +269,7 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
     if (auto* trace = _runtime.readTrace; trace != nullptr) {
         if (inst.Value() == trace->leaf) trace->leaves.emplace_back(trace->leafSlot, address);
         else trace->otherReads.push_back(address);
+        ++trace->unbased;
     }
     std::uint32_t word = 0;
     if (_runtime.readMemory != nullptr) {

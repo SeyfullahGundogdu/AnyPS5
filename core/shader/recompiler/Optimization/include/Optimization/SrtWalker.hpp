@@ -97,6 +97,13 @@ struct SrtReadTrace {
     std::uint32_t leafSlot = 0;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> leaves;
     std::vector<std::uint64_t> otherReads;
+    struct BasedRead {
+        std::uint64_t address = 0;
+        std::int32_t slot = -1;
+        std::int32_t base = -1;
+    };
+    std::vector<BasedRead> based;
+    std::uint32_t unbased = 0;
 };
 
 struct SrtRuntime {

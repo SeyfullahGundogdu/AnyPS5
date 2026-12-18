@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <utility>
 
@@ -33,6 +34,9 @@ public:
     SrtTapeCompiler(const IrResourcePlan& plan, SrtTape& tape) : plan(plan), tape(tape) {
         contexts.push_back({nullptr, false, true});
         contexts.push_back({nullptr, true, false});
+        for (std::uint32_t slot = 0; slot < plan.srtReads.size(); ++slot) {
+            if (plan.srtReads[slot].value != nullptr) readSlots.emplace(plan.srtReads[slot].value->Resolve(), slot);
+        }
     }
 
     bool Build() {
@@ -210,7 +214,9 @@ private:
                 node.clean = current.clean;
                 node.loaded = LoadedFromMemory(*handle);
                 node.source = value;
+                if (const auto own = readSlots.find(value); own != readSlots.end()) node.ownSlot = static_cast<std::int32_t>(own->second);
                 if (IrValue* low = handle->Argument(0); low != nullptr) {
+                    if (const auto base = SlotOf(low); base >= 0) node.baseSlot = base;
                     low = low->Resolve();
                     if (!low->HasImmediate() && low->Opcode() == IrOpcode::GetUserData && low->ArgumentCount() >= 1 && low->Argument(0) != nullptr) {
                         const auto reg = RegIndex(static_cast<ScalarReg>(low->Argument(0)->Register().index));
@@ -284,6 +290,17 @@ private:
     std::map<std::pair<const IrValue*, std::uint32_t>, std::uint32_t> built;
     std::uint32_t failNode = SrtTape::NoNode;
     bool malformed = false;
+    std::unordered_map<const IrValue*, std::uint32_t> readSlots;
+
+    std::int32_t SlotOf(IrValue* raw) const {
+        const IrValue* value = raw->Resolve();
+        if (value->Opcode() == IrOpcode::ReadConst && value->ArgumentCount() >= 2 && value->Argument(1) != nullptr) {
+            const IrValue* slot = value->Argument(1)->Resolve();
+            return slot->HasImmediate() && slot->Type() == IrType::U32 && slot->ImmediateU32() < plan.srtReads.size() ? static_cast<std::int32_t>(slot->ImmediateU32()) : -1;
+        }
+        const auto found = readSlots.find(value);
+        return found != readSlots.end() ? static_cast<std::int32_t>(found->second) : -1;
+    }
 };
 
 bool SrtTape::Enabled() {
@@ -444,6 +461,7 @@ bool SrtTape::compute(Frame& frame, const Node& node, std::uint64_t& result) con
             if (auto* trace = frame.runtime.readTrace; trace != nullptr) {
                 if (node.source == trace->leaf) trace->leaves.emplace_back(trace->leafSlot, address);
                 else trace->otherReads.push_back(address);
+                trace->based.push_back({address, node.ownSlot, node.baseSlot});
             }
             const auto reader = node.clean ? frame.runtime.readSpecializationMemory : frame.runtime.readMemory;
             std::uint32_t word = 0;
@@ -553,6 +571,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
     auto* trace = runtime.readTrace;
     const auto leavesBefore = trace != nullptr ? trace->leaves.size() : 0;
     const auto readsBefore = trace != nullptr ? trace->otherReads.size() : 0;
+    const auto basedBefore = trace != nullptr ? trace->based.size() : 0;
     auto* use = runtime.userDataUse;
     const auto baseBefore = use != nullptr ? use->asBase : 0;
     const auto valueBefore = use != nullptr ? use->asValue : 0;
@@ -561,6 +580,7 @@ bool SrtTape::Run(const IrResourcePlan& plan, const SrtRuntime& runtime, std::ve
         if (trace != nullptr) {
             trace->leaves.resize(leavesBefore);
             trace->otherReads.resize(readsBefore);
+            trace->based.resize(basedBefore);
             trace->leaf = nullptr;
         }
         if (use != nullptr) {

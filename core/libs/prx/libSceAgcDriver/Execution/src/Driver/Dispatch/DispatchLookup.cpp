@@ -31,6 +31,9 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             std::vector<ShaderRecompiler::MemoryRegion> regions;
 
             std::vector<std::pair<std::uint32_t, std::uint32_t>> liveData;
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> relocatedRuns;
+            bool relocatedHit = false;
+            std::uint64_t relocationTries = 0, relocationUnmoved = 0;
             const auto waitedBeforeValidate = profile ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             if (!stampValidate() || variants.front()->linking != nullptr) {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
@@ -47,6 +50,16 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) {
                         result = validateVariant(address, submission.queue, *variants[i], regions, imagesFlushed, runsSynced, sampling, &liveData);
                         ++(result == EntryOutcome::Equal || result == EntryOutcome::EqualData ? retriesEqual : retriesMoved);
+                    }
+                    if (result == EntryOutcome::Differing && !variants[i]->pointers.empty()) {
+                        ++relocationTries;
+                        bool moved = false;
+                        const auto relocated = validateRelocated(address, submission.queue, *variants[i], relocatedRuns, regions, imagesFlushed, runsSynced, sampling, liveData, moved);
+                        if (!moved) ++relocationUnmoved;
+                        if (relocated == EntryOutcome::EqualData) {
+                            result = relocated;
+                            relocatedHit = true;
+                        }
                     }
                     if (i == 0) outcome = result;
                     if (result == EntryOutcome::Equal || result == EntryOutcome::EqualData) {
@@ -109,6 +122,8 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             counters.retriesEqual += retriesEqual;
             counters.retriesMoved += retriesMoved;
             counters.variantsCompared += compared;
+            counters.relocationTries += relocationTries;
+            counters.relocationUnmoved += relocationUnmoved;
             switch (outcome) {
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
@@ -129,9 +144,10 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     liveWords = variant->words;
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
-                    appendEntryRegions(*variant, regions, &liveWords);
+                    appendEntryRegions(*variant, regions, &liveWords, relocatedHit ? &relocatedRuns : nullptr);
                     compiledResult = patchDataWords(*variant, liveWords);
                     ++counters.dataHits;
+                    if (relocatedHit) ++counters.relocationHits;
                     counters.dataWordsRefreshed += liveData.size();
                     ++counters.dataHitsByRank[rank];
                 }

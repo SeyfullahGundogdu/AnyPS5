@@ -267,7 +267,7 @@ void verifyFrontendProgram(const ShaderRecompiler::IrProgram& reused, const Shad
     const auto& left = reused.Resources();
     const auto& right = fresh.Resources();
     require(left.stage == right.stage && left.shaderHash == right.shaderHash && left.userDataBase == right.userDataBase && left.userDataCount == right.userDataCount && left.srgbDecodeFormats == right.srgbDecodeFormats, "frontend pair: resource identity changed");
-    require(left.memoryInfo == right.memoryInfo && left.materializationSources == right.materializationSources && left.guardedSrtSlots == right.guardedSrtSlots && left.srtGuardOffset == right.srtGuardOffset && left.cleanFlatSlots == right.cleanFlatSlots && left.pureFlatSlots == right.pureFlatSlots, "frontend pair: resource planning changed");
+    require(left.memoryInfo == right.memoryInfo && left.materializationSources == right.materializationSources && left.guardedSrtSlots == right.guardedSrtSlots && left.srtGuardOffset == right.srtGuardOffset && left.cleanFlatSlots == right.cleanFlatSlots && left.pureFlatSlots == right.pureFlatSlots && left.pointerFlatSlots == right.pointerFlatSlots, "frontend pair: resource planning changed");
     require(left.descriptorSources.size() == right.descriptorSources.size() && left.srtReads.size() == right.srtReads.size(), "frontend pair: resource counts changed");
     for (std::size_t index = 0; index < left.descriptorSources.size(); ++index) {
         const auto& a = left.descriptorSources[index];
@@ -14171,6 +14171,15 @@ int main(int argc, char** argv) {
             require(slot < pure.size() && pure[slot] != 0 && capture->snapshot.flattenedSrt.at(slot) == payload, "the traced leaf is not the pure slot");
             require(std::find(trace.otherReads.begin(), trace.otherReads.end(), address) != trace.otherReads.end(), "the table pointer read was not traced among the other reads");
             require(std::find(trace.otherReads.begin(), trace.otherReads.end(), reinterpret_cast<std::uintptr_t>(&payload)) == trace.otherReads.end(), "the payload counts as a walk read");
+            const auto& pointers = capture->plan->pointerFlatSlots;
+            require(pointers.size() == pure.size() && std::count(pointers.begin(), pointers.end(), std::uint8_t{1}) == 1, "the table pointer is not the one pointer flat slot");
+            const auto pointer = static_cast<std::int32_t>(std::find(pointers.begin(), pointers.end(), std::uint8_t{1}) - pointers.begin());
+            require(pure[static_cast<std::size_t>(pointer)] == 0u, "the table pointer slot is also pure");
+            require(trace.unbased == 0 && trace.based.size() >= trace.leaves.size() + trace.otherReads.size(), "the walk did not record a base for every read");
+            const auto payloadRead = std::find_if(trace.based.begin(), trace.based.end(), [&](const auto& read) { return read.address == reinterpret_cast<std::uintptr_t>(&payload); });
+            require(payloadRead != trace.based.end() && payloadRead->base == pointer && payloadRead->slot == static_cast<std::int32_t>(slot), "the payload read is not based on the table pointer slot");
+            const auto pointerRead = std::find_if(trace.based.begin(), trace.based.end(), [&](const auto& read) { return read.slot == pointer; });
+            require(pointerRead != trace.based.end() && pointerRead->address == address && pointerRead->base == -1, "the table pointer read is not traced at the table");
         }
         auto regions = memory.Regions();
         std::size_t capturedBytes = 0;

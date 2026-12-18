@@ -43,6 +43,16 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 
 inline constexpr std::size_t MaxDispatchVariants = 8;
 
+struct PointerLink {
+    static constexpr std::uint32_t NoSlot = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t address = 0;
+    std::uint32_t position = 0;
+    std::uint32_t slot = NoSlot;
+    std::int32_t parent = -1;
+};
+
+inline constexpr std::size_t MaxPointerLinks = 64;
+
 struct DispatchVariant {
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
@@ -62,6 +72,8 @@ struct DispatchVariant {
     std::vector<std::uint32_t> dataPositions;
     std::vector<std::uint32_t> dataSlots;
     std::uint32_t flatBinding = NoFlatBinding;
+    std::vector<PointerLink> pointers;
+    std::vector<std::int8_t> runPointers;
 
     std::uint32_t pushOffset = 0;
     std::vector<std::int8_t> runBases;
@@ -109,6 +121,7 @@ struct EntryCounters {
 
     std::uint64_t dataHits = 0, dataWordsRefreshed = 0, dataVerified = 0, dataInserts = 0, dataPositionsInserted = 0, dataLeavesUnmapped = 0, dataLeavesMismatched = 0, dataLeavesAliased = 0;
     std::array<std::uint64_t, MaxDispatchVariants> dataHitsByRank{};
+    std::uint64_t relocationTries = 0, relocationUnmoved = 0, relocationHits = 0, pointerInserts = 0, pointerLinksInserted = 0;
     std::set<std::size_t> differingPositions;
     std::size_t differingFirstPosition = std::numeric_limits<std::size_t>::max(), differingLastPosition = 0;
     std::map<std::uint64_t, std::uint64_t> differingByProgram;

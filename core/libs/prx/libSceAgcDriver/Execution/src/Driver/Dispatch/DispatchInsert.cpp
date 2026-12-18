@@ -61,13 +61,17 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         if (linking != nullptr) supplied.insert(supplied.end(), linking->dependencies.begin(), linking->dependencies.end());
         fresh->runs.reserve(srtRegions.size());
         fresh->words.reserve(capturedWords);
-        for (const auto& region : srtRegions) {
-            fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
-            const auto count = region.bytes.size() / sizeof(std::uint32_t);
-            const auto offset = fresh->words.size();
-            fresh->words.resize(offset + count);
-            std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
-            AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+        if (dataHits() && !stampValidate() && capture != nullptr) {
+            tagPointerRuns(*fresh, srtRegions, *capture, supplied);
+        } else {
+            for (const auto& region : srtRegions) {
+                fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+                const auto count = region.bytes.size() / sizeof(std::uint32_t);
+                const auto offset = fresh->words.size();
+                fresh->words.resize(offset + count);
+                std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
+                AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+            }
         }
 
         DataWordPositionCounts dataCounts;
@@ -122,6 +126,10 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             if (!fresh->dataPositions.empty()) {
                 ++entryCounters.dataInserts;
                 entryCounters.dataPositionsInserted += fresh->dataPositions.size();
+            }
+            if (!fresh->pointers.empty()) {
+                ++entryCounters.pointerInserts;
+                entryCounters.pointerLinksInserted += fresh->pointers.size();
             }
             entryCounters.dataLeavesUnmapped += dataCounts.unmapped;
             entryCounters.dataLeavesMismatched += dataCounts.mismatched;

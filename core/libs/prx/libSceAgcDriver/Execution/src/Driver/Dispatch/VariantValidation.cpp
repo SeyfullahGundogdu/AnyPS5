@@ -27,12 +27,13 @@ QueuedOverlap QueuedWritesOver(DrawPipeline& pipeline, std::span<const ShaderRec
 
 }
 
-void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
+void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words, const std::vector<std::pair<std::uint64_t, std::uint64_t>>* runs) {
     const auto& source = words != nullptr ? *words : variant.words;
-    regions.reserve(regions.size() + variant.runs.size());
+    const auto& spans = runs != nullptr ? *runs : variant.runs;
+    regions.reserve(regions.size() + spans.size());
     std::size_t offset = 0;
     std::size_t shared = 0;
-    for (const auto& [begin, end] : variant.runs) {
+    for (const auto& [begin, end] : spans) {
         const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
         auto bytes = std::as_bytes(std::span<const std::uint32_t>(source).subspan(offset, count));
         while (shared < variant.shared.size() && variant.shared[shared].first + variant.shared[shared].count <= offset) ++shared;
@@ -70,9 +71,13 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(
             patched->drawKeyMemo = {};
         }
     }
+    if (variant.flatBinding >= patched->bindings.size()) return patched;
     auto& descriptor = patched->bindings[variant.flatBinding].guestDescriptor;
     for (std::size_t k = 0; k < variant.dataPositions.size(); ++k) {
         if (variant.dataSlots[k] < descriptor.size()) descriptor[variant.dataSlots[k]] = words[variant.dataPositions[k]];
+    }
+    for (const auto& link : variant.pointers) {
+        if (link.slot < descriptor.size() && link.position < words.size()) descriptor[link.slot] = words[link.position];
     }
     return patched;
 }
