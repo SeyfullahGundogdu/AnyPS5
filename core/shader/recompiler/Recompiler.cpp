@@ -1389,7 +1389,11 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         key.push_back(descriptor.dwordCount);
         key.push_back(descriptor.dwords[0] != 0u || (descriptor.dwords[1] & 0xffu) != 0u);
         key.push_back(descriptor.dwords[1] & ~0xffu);
-        for (std::size_t word = 2; word < 8; ++word) key.push_back(descriptor.dwords[word]);
+        for (std::size_t word = 2; word < 8; ++word) key.push_back(descriptor.dwords[word] & (word == 5 ? ~((0xfffu << 8u) | (1u << 25u)) : word == 6 ? ~0xffu : ~0u));
+    }
+    for (std::uint32_t index = 0; index < variant.info.info.images.size(); ++index) {
+        const auto storage = ResourceMaterializer::StorageReadImage(variant.info.info, index);
+        if (storage != NoTable) key.push_back(snapshot.images.at(index) == snapshot.images.at(storage));
     }
     for (std::size_t index = 0; index < variant.info.info.samplers.size(); ++index) {
         const auto& descriptor = snapshot.samplers.at(index);
