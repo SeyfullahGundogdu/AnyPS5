@@ -1,7 +1,0 @@
-if(BUILD_TESTING)
-    add_test_executable(agc_shadow_redirect_table_tests tests/ShadowRedirectTable.cpp)
-    target_include_directories(agc_shadow_redirect_table_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/shader/recompiler)
-    configure_windows_unwind(agc_shadow_redirect_table_tests)
-    add_test(NAME agc_shadow_redirect_table COMMAND agc_shadow_redirect_table_tests)
-    set_tests_properties(agc_shadow_redirect_table PROPERTIES TIMEOUT 60)
-endif()

@@ -20,6 +20,11 @@ std::map<std::size_t, Driver::ResolvedDispatch>& Driver::resolvedAhead() {
     return ShaderRecompiler::ThreadOwned(resolved);
 }
 
+std::size_t& Driver::skippedEmptyIndirectEnd() {
+    static thread_local std::size_t end = 0;
+    return end;
+}
+
 Driver::GroupCaptureStats& Driver::groupCaptureStats() {
     static thread_local GroupCaptureStats stats;
     return stats;
@@ -63,6 +68,7 @@ std::size_t& PreviewedUntil() {
 
 void Driver::clearResolvedAhead() {
     PreviewedUntil() = 0;
+    skippedEmptyIndirectEnd() = 0;
     auto& resolved = resolvedAhead();
     if (resolved.empty()) return;
     groupCaptureStats().stale += resolved.size();
@@ -121,7 +127,7 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
-    if (!allQueues && submission.queue == 0) return;
+    if ((!allQueues && submission.queue == 0) || from < skippedEmptyIndirectEnd()) return;
     if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
     auto& resolved = resolvedAhead();
     const auto localDevice = device.Load();
@@ -280,9 +286,15 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             }
             currentPacketOffset() = cursor;
             try {
+                bool skippedEmpty = false;
                 if (opcode == 0x15) dispatch(scratch, packet, submission);
-                else dispatchIndirect(scratch, packet, submission);
+                else skippedEmpty = dispatchIndirect(scratch, packet, submission) == IndirectDispatchResult::SkippedEmpty;
                 Pm4::NoteDispatchRegisters(packet, scratch);
+                if (skippedEmpty) {
+                    skippedEmptyIndirectEnd() = next;
+                    cursor = next;
+                    continue;
+                }
             } catch (const std::exception&) {
                 ++stats.failures;
                 break;

@@ -1,10 +1,26 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
-#include "ThreadOwned.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include <cstdlib>
 #include <cstring>
 
 namespace AgcDriver::DriverDetail {
+
+namespace {
+
+struct CaptureScratch {
+    std::vector<std::byte> known;
+    std::vector<std::size_t> pending;
+    std::vector<VouchedRegions> skipped;
+    std::vector<std::byte> live;
+    std::vector<ShaderMemory::PendingWrite> policies;
+    std::vector<std::size_t> knownOffsets;
+    std::vector<std::byte> knownBytes;
+};
+
+struct CaptureScratchTag {};
+
+}
 
 bool Driver::captureStable(std::span<const ShaderRecompiler::MemoryRegion> captured) {
     using Policy = ShaderMemory::PendingWrite;
@@ -15,8 +31,7 @@ bool Driver::captureStable(std::span<const ShaderRecompiler::MemoryRegion> captu
     double waited = 0;
     PendingView pending;
     pending.Load();
-    thread_local std::vector<std::byte>* knownSlot = nullptr;
-    auto& known = ShaderRecompiler::ThreadOwned(knownSlot);
+    auto& known = ThreadScratch<CaptureScratch, CaptureScratchTag>().known;
     for (const auto& region : captured) {
         if (!stable) break;
         known.resize(region.bytes.size());
@@ -60,15 +75,7 @@ bool Driver::captureStable(std::span<const ShaderRecompiler::MemoryRegion> captu
 bool Driver::validateCaptured(std::uint64_t program, std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderRecompiler::RecompileResult& compiled, bool inPlace, const PendingView& view, bool* unmapped, std::optional<SampledReadScope>* sampling, const DataMask* data, std::span<const VouchedRegions> vouched) {
     using Policy = ShaderMemory::PendingWrite;
 
-    struct Scratch {
-        std::vector<std::size_t> pending;
-        std::vector<VouchedRegions> skipped;
-        std::vector<Policy> policies;
-        std::vector<std::size_t> knownOffsets;
-        std::vector<std::byte> knownBytes;
-    };
-    thread_local Scratch* scratchSlot = nullptr;
-    auto& scratch = ShaderRecompiler::ThreadOwned(scratchSlot);
+    auto& scratch = ThreadScratch<CaptureScratch, CaptureScratchTag>();
     auto& pending = scratch.pending;
     pending.clear();
     auto& skipped = scratch.skipped;
@@ -86,8 +93,7 @@ bool Driver::validateCaptured(std::uint64_t program, std::uint32_t queue, std::s
     }
 
     const auto compareMasked = [&](const ShaderRecompiler::MemoryRegion& region, std::size_t first) {
-        thread_local std::vector<std::byte>* liveSlot = nullptr;
-        auto& live = ShaderRecompiler::ThreadOwned(liveSlot);
+        auto& live = scratch.live;
         live.resize(region.bytes.size());
         const auto copied = GuestMemory::CopyMapped(region.guestAddress, live);
         if (copied != GuestMemory::Compare::Equal) return copied;

@@ -141,7 +141,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
-                    liveWords = variant->words;
+                    liveWords = CapturedWords(*variant);
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
                     appendEntryRegions(*variant, regions, &liveWords, relocatedHit ? &relocatedRuns : nullptr);
@@ -178,7 +178,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                         again->second = std::move(rotated);
                     }
 
-                    if (dispatchCacheHits - again->second->touched > dispatchCacheEntries() / 8) {
+                    if (dispatchCacheHits - again->second->touched > dispatchCache.size() / 8) {
                         dispatchOrder.splice(dispatchOrder.begin(), dispatchOrder, again->second->order);
                         again->second->touched = dispatchCacheHits;
                         ++counters.touches;

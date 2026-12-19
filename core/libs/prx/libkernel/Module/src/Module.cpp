@@ -10,6 +10,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -206,7 +207,7 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
     for (std::uint16_t index = 0; index < image->dlpi_phnum; ++index) {
       const auto& header = image->dlpi_phdr[index];
       const auto start = image->dlpi_addr + header.p_vaddr;
-      if (header.p_type == PT_LOAD && first == nullptr) first = &header;
+      if (header.p_type == PT_LOAD && !IsPageZeroAlias(*image, header) && first == nullptr) first = &header;
       if (header.p_type == PT_LOAD && search.address >= start && search.address - start < header.p_memsz) contains = true;
       if (header.p_type == PT_GNU_EH_FRAME) frames = &header;
     }
@@ -266,6 +267,21 @@ int FindModuleInfoForUnwind(uint64_t addr, ModuleInfoForUnwind* info) {
 #endif
 }
 
+struct ErrnoGuard {
+  int saved = errno;
+  ~ErrnoGuard() { errno = saved; }
+};
+
+bool CopyUnwindSize(const ModuleInfoForUnwind* info, std::uint64_t& size) {
+  return GuestCopyIn_nid_no_patch(&size, &info->st_size, sizeof(size));
+}
+
+bool StoreUnwindInfo(ModuleInfoForUnwind* info, const ModuleInfoForUnwind& value) {
+  const GuestArena::HostWrite guard(info, sizeof(value));
+  if (!guard.Open() || !GuestWritable_nid_no_patch(info, sizeof(value))) return false;
+  return GuestCopyOut_nid_no_patch(info, &value, sizeof(value));
+}
+
 }
 #endif
 
@@ -288,20 +304,26 @@ int APS5_VABI sceKernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleIn
   if (!info) return SCE_KERNEL_ERROR_EFAULT;
   NotImplemented_nid_no_patch(__func__);
 #else
+  const ErrnoGuard restoreErrno;
   if (flags != 1 && flags != 2) {
     if (!info) throw std::invalid_argument("sceKernelGetModuleInfoForUnwind: a null output with flags other than 1 or 2, which the console clears without checking");
-    std::memset(info, 0, sizeof(ModuleInfoForUnwind));
+    constexpr ModuleInfoForUnwind empty{};
+    if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_KERNEL_ERROR_EINVAL;
   }
   if (!info) return SCE_KERNEL_ERROR_EFAULT;
-  const std::uint64_t size = info->st_size;
+  std::uint64_t size = 0;
+  if (!CopyUnwindSize(info, size)) return SCE_KERNEL_ERROR_EFAULT;
   if (size < sizeof(ModuleInfoForUnwind)) return SCE_KERNEL_ERROR_EINVAL;
   if (flags == 2) NotImplemented_nid_no_patch("sceKernelGetModuleInfoForUnwind: flags 2, a search by the module's second address range");
-  if (FindModuleInfoForUnwind(addr, info) != 0) {
-    std::memset(info, 0, sizeof(ModuleInfoForUnwind));
+  ModuleInfoForUnwind local{};
+  if (FindModuleInfoForUnwind(addr, &local) != 0) {
+    constexpr ModuleInfoForUnwind empty{};
+    if (!StoreUnwindInfo(info, empty)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_KERNEL_ERROR_ESRCH;
   }
-  info->st_size = size;
+  local.st_size = size;
+  if (!StoreUnwindInfo(info, local)) return SCE_KERNEL_ERROR_EFAULT;
   return 0;
 #endif
 }
@@ -310,6 +332,24 @@ namespace {
 
 thread_local PendingModuleArgs pendingModuleArgs;
 thread_local int pendingModuleInitResult = 0;
+
+class ModuleStartScope {
+public:
+    ModuleStartScope(std::size_t args, const void* argp)
+        : previousArgs(pendingModuleArgs), previousResult(pendingModuleInitResult) {
+        pendingModuleArgs = {args, argp};
+        pendingModuleInitResult = 0;
+    }
+
+    ~ModuleStartScope() {
+        pendingModuleArgs = previousArgs;
+        pendingModuleInitResult = previousResult;
+    }
+
+private:
+    const PendingModuleArgs previousArgs;
+    const int previousResult;
+};
 
 bool StoreModuleResult(int* result, int value) {
     const int savedErrno = errno;
@@ -338,14 +378,10 @@ KernelModule APS5_VABI sceKernelLoadStartModule(const char* module_file_name, si
  if (!module_file_name) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
  std::string guestPath;
  if (CopyGuestPath_nid_no_patch(module_file_name, guestPath)) return static_cast<KernelModule>(SCE_KERNEL_ERROR_EFAULT);
- pendingModuleArgs = {args, argp};
- pendingModuleInitResult = 0;
+ const ModuleStartScope start(args, argp);
  const auto systemLibrary = SystemLibraryPath(guestPath);
  void* handle = dlopen_nid_postfix(systemLibrary ? systemLibrary->c_str() : guestPath.c_str(), kRtldNow);
- const int started = pendingModuleInitResult;
- pendingModuleArgs = {};
- pendingModuleInitResult = 0;
- if (res) StoreModuleResult(res, started);
+ if (res) StoreModuleResult(res, pendingModuleInitResult);
  if (!handle) return static_cast<KernelModule>(SCE_KERNEL_ERROR_ENOENT);
  return static_cast<KernelModule>(reinterpret_cast<intptr_t>(handle));
 }
